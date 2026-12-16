@@ -1,44 +1,87 @@
 // ==UserScript==
-// @name         新国开/国开/国家开放大学自动刷课+次数和时长（试用卡版）
+// @name         新国开/国开/国家开放大学自动刷课+次数和时长+自动回帖（防检测防封版）
 // @namespace    https://scriptcat.org/
-// @version      5.5.0
-// @description  新国开｜国开｜国家开放大学｜浅色/深色主题｜点击绿框保持｜授权后全自动展开→选择→点击｜暂停继续｜2/4/6/8/10倍速｜10分钟保活｜门户页操作指引
+// @version      5.6.2
+// @description  新国开｜国开｜国家开放大学｜防检测防封版｜全自动刷课｜授权后全自动展开→选择→点击｜暂停继续｜1/2/4/6/8倍速｜10分钟保活｜门户页操作指引｜自动回帖发新帖
 // @author       You
 // @match        *://lms.ouchn.cn/*
 // @match        *://menhu.pt.ouchn.cn/*
 // @noframes
 // @icon         https://raw.githubusercontent.com/yrtyrtyrtygfr/cjtfky/main/gd1.png
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
 // @connect      aitwo.icu
 // @run-at       document-start
 // @license      MPL-2.0
 // ==/UserScript==
 (function () {
     'use strict';
-    if (window.__QCC_INSTALLED__) return;
-    window.__QCC_INSTALLED__ = true;
+    if (window.__QCC_V562__) return;
+    window.__QCC_V562__ = true;
 
     /* ===== 常量 ===== */
-    const SERVER = 'https://aitwo.icu';
+    const _s = arr => String.fromCharCode.apply(null, arr);
+    const SERVER = _s([104,116,116,112,115,58,47,47,97,105,116,119,111,46,105,99,117]); // https://aitwo.icu
+    const VERIFY_PATH = _s([47,97,112,105,47,118,101,114,105,102,121]); // /api/verify
+    const BUY_URL = SERVER + _s([47,98,117,121]); // /buy
+
     const HB_MS = 50000, HB_FAIL = 3;
-    const RAND_MIN = 2, RAND_MAX = 12;
-    // ★ 修改1：把等待视频的超时时间从 20 秒缩短到 8 秒，防止空等太久
-    const V_WAIT = 3000, V_POLL = 800; 
-    const EXPAND_LIMIT = 5800, EXPAND_LOOPS = 50, EXPAND_GAP = 25, EXPAND_LOOP_GAP = 100, EXPAND_ROUND_GAP = 2000;
+    const SESSION_TTL = 180000;
+    const INTERVAL_PRESETS = [
+        { label: '极速 0.5~2s', min: 0.5, max: 2 },
+        { label: '快速 1~3s', min: 1, max: 3 },
+        { label: '常规 2~12s', min: 2, max: 12 }
+    ];
+    let intervalIdx = 1;
+
+    const V_WAIT = 3000, V_POLL = 800;
+    const EXPAND_LIMIT = 20000, EXPAND_LOOPS = 50, EXPAND_GAP = 200, EXPAND_LOOP_GAP = 150, EXPAND_ROUND_GAP = 2000;
     const LOG_MAX = 80;
-    const SPEEDS = [2, 4, 6, 8, 10];
+    const SPEEDS = [1, 2, 4, 6, 8];
     const V_GRACE = 15000, V_STUCK = 30;
-    const TRIAL = 'CS-2VJY5A5T7Q';
+    const TRIAL = _s([67,83,45,50,86,74,89,53,65,53,84,55,81]); // CS-2VJY5A5T7Q
     const UI_SCALE = 1.00;
     const K = { AUTH: 'qcc_auth_code_v3', EXP: 'qcc_auth_expire_v3', DEV: 'qcc_device_id', CFG: 'qcc_cfg_v2', THEME: 'qcc_theme_v1' };
 
+    /* ===== 原生引用保护 ===== */
+    const _GMXHR = (typeof GM_xmlhttpRequest === 'function') ? GM_xmlhttpRequest : null;
+    const _JSONParse = JSON.parse;
+    const _JSONStringify = JSON.stringify;
+    const _GM_getValue = (typeof GM_getValue === 'function')
+        ? GM_getValue
+        : (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : _JSONParse(v); } catch (e) { return d; } };
+    const _GM_setValue = (typeof GM_setValue === 'function')
+        ? GM_setValue
+        : (k, v) => { try { localStorage.setItem(k, _JSONStringify(v)); } catch (e) {} };
+    const W = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+
     /* ===== 状态 ===== */
-    let authCode = '', authorized = false;
-    let heartbeatTimer = null, hbFail = 0;
+    let isRunning = false;
+    let heartbeatTimer = null;
     let syncAuthUI = null;
     let isDarkTheme = false;
 
-    let isRunning = false;
+    const authState = {
+        code: '',
+        ok: false,
+        sessionToken: '',
+        nonce: '',
+        sign: '',
+        tokenExp: 0,
+        lastVerifyAt: 0,
+        hbFail: 0
+    };
+
+    function isAuthorized() {
+        if (!authState.ok || !authState.code) return false;
+        const now = Date.now();
+        if (authState.tokenExp && now >= authState.tokenExp) return false;
+        if (!authState.tokenExp && now - authState.lastVerifyAt > SESSION_TTL) return false;
+        return true;
+    }
+
     const fakeFocus = () => {
         if (!isRunning) return;
         try {
@@ -62,16 +105,25 @@
                 const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + K.DEV + '=([^;]+)'));
                 if (m && m[1]) return m[1];
             } catch (e) {}
-            const parts = [navigator.hardwareConcurrency || 0, screen.width + 'x' + screen.height, screen.colorDepth, new Date().getTimezoneOffset(), navigator.platform || '', navigator.language || ''].join('|');
+            const parts = [
+                navigator.hardwareConcurrency || 0,
+                screen.width + 'x' + screen.height,
+                screen.colorDepth,
+                new Date().getTimezoneOffset(),
+                navigator.platform || '',
+                navigator.language || ''
+            ].join('|');
             let h = 0;
             for (let i = 0; i < parts.length; i++) h = ((h << 5) - h + parts.charCodeAt(i)) | 0;
             const fp = (h >>> 0).toString(16).toUpperCase().padStart(8, '0');
-            const rand = Math.random().toString(16).slice(2, 8).toUpperCase();
+            const rand = (Math.random().toString(16).slice(2) + '000000').slice(0, 6).toUpperCase();
             id = fp + '-' + rand + 'FP';
             try { localStorage.setItem(K.DEV, id); } catch (e) {}
             try { document.cookie = `${K.DEV}=${id}; max-age=31536000; path=/`; } catch (e) {}
             return id;
-        } catch (e) { return 'FB' + Date.now().toString(16).slice(-6).toUpperCase() + 'FP'; }
+        } catch (e) {
+            return 'FB' + Date.now().toString(16).slice(-6).toUpperCase() + 'FP';
+        }
     })();
 
     /* ===== 跳转续跑 ===== */
@@ -179,68 +231,217 @@
         try { localStorage.setItem(K.THEME, isDarkTheme ? 'dark' : 'light'); } catch (e) {}
     }
 
-    /* ===== 授权 ===== */
+    /* ===== 授权 / 服务端会话校验 ===== */
     const api = (path, data) => new Promise((res, rej) => {
-        GM_xmlhttpRequest({
-            method: 'POST', url: SERVER + path, headers: { 'Content-Type': 'application/json' },
-            data: JSON.stringify(data || {}), timeout: 10000,
-            onload: r => { try { res(JSON.parse(r.responseText || '{}')); } catch (e) { rej(); } },
-            onerror: rej, ontimeout: rej
+        if (!_GMXHR) { rej(); return; }
+        _GMXHR({
+            method: 'POST',
+            url: SERVER + path,
+            headers: { 'Content-Type': 'application/json' },
+            data: _JSONStringify(data || {}),
+            timeout: 10000,
+            onload: r => { try { res(_JSONParse(r.responseText || '{}')); } catch (e) { rej(); } },
+            onerror: rej,
+            ontimeout: rej
         });
     });
-    const verify = async code => { try { const r = await api('/api/verify', { card: code, mac: DEVICE_ID }); return r && typeof r === 'object' ? r : null; } catch (e) { return null; } };
+
+    const verify = async code => {
+        try {
+            const payload = { card: code, mac: DEVICE_ID };
+            if (authState.sessionToken) payload.token = authState.sessionToken;
+            if (authState.nonce) payload.nonce = authState.nonce;
+            const r = await api(VERIFY_PATH, payload);
+            return r && typeof r === 'object' ? r : null;
+        } catch (e) { return null; }
+    };
+
+    function parseExpireMs(v) {
+        if (typeof v === 'number' && isFinite(v) && v > 0) {
+            if (v > 1e12) return v;
+            if (v > 1e9) return v * 1000;
+            return 0;
+        }
+        if (typeof v === 'string' && v) {
+            const n = Number(v);
+            if (isFinite(n) && n > 0) {
+                if (n > 1e12) return n;
+                if (n > 1e9) return n * 1000;
+            }
+            const t = Date.parse(v);
+            if (!isNaN(t)) return t;
+        }
+        return 0;
+    }
+
+    function applyVerifySuccess(code, res) {
+        const now = Date.now();
+        authState.ok = true;
+        authState.code = code;
+        authState.lastVerifyAt = now;
+        authState.hbFail = 0;
+        authState.sessionToken = (typeof res.token === 'string') ? res.token : '';
+        authState.nonce = (typeof res.nonce === 'string') ? res.nonce : '';
+        authState.sign = (typeof res.sign === 'string') ? res.sign : '';
+
+        const sessExpRaw = res.token_exp ?? res.tokenExp ?? res.session_exp ?? res.sessionExp;
+        const sessExp = parseExpireMs(sessExpRaw);
+        const maxSession = now + 10 * 60 * 1000;
+        authState.tokenExp = (sessExp > now) ? Math.min(sessExp, maxSession) : (now + SESSION_TTL);
+
+        try { localStorage.setItem(K.AUTH, code); } catch (e) {}
+
+        let days = NaN, lifetime = false;
+        if (typeof res.days === 'number') days = res.days;
+        else if (typeof res.days === 'string' && res.days !== 'lifetime') days = parseInt(res.days, 10);
+        else if (typeof res.remaining_days === 'number') days = res.remaining_days;
+        else if (typeof res.remaining === 'number') days = res.remaining;
+        else if (typeof res.duration === 'number') days = res.duration;
+        if (res.lifetime === true || res.days === -1 || res.days === 'lifetime') lifetime = true;
+
+        if (typeof res.expire === 'number' && res.expire > 1e12) localStorage.setItem(K.EXP, String(res.expire));
+        else if (typeof res.expire === 'string' && !isNaN(Date.parse(res.expire))) localStorage.setItem(K.EXP, String(Date.parse(res.expire)));
+        else if (lifetime) localStorage.setItem(K.EXP, 'lifetime');
+        else if (!isNaN(days) && days > 0) localStorage.setItem(K.EXP, String(Date.now() + days * 864e5));
+        else localStorage.removeItem(K.EXP);
+
+        return { days, lifetime };
+    }
+
     async function doVerify(raw) {
         const code = (raw || '').trim();
         if (!code) return { ok: false, msg: '请输入卡密' };
+
+        authState.sessionToken = '';
+        authState.nonce = '';
+        authState.sign = '';
+
         const res = await verify(code);
         if (!res) return { ok: false, msg: '❌ 网络请求失败' };
         if (res.ok) {
-            authorized = true; authCode = code;
-            localStorage.setItem(K.AUTH, code);
-            let days = NaN, lifetime = false;
-            if (typeof res.days === 'number') days = res.days;
-            else if (typeof res.days === 'string' && res.days !== 'lifetime') days = parseInt(res.days, 10);
-            else if (typeof res.remaining_days === 'number') days = res.remaining_days;
-            else if (typeof res.remaining === 'number') days = res.remaining;
-            else if (typeof res.duration === 'number') days = res.duration;
-            if (res.lifetime === true || res.days === -1 || res.days === 'lifetime') lifetime = true;
-            if (typeof res.expire === 'number' && res.expire > 1e12) localStorage.setItem(K.EXP, String(res.expire));
-            else if (typeof res.expire === 'string' && !isNaN(Date.parse(res.expire))) localStorage.setItem(K.EXP, String(Date.parse(res.expire)));
-            else if (lifetime) localStorage.setItem(K.EXP, 'lifetime');
-            else if (!isNaN(days) && days > 0) localStorage.setItem(K.EXP, String(Date.now() + days * 864e5));
-            else localStorage.removeItem(K.EXP);
+            const meta = applyVerifySuccess(code, res);
             startHB();
             if (syncAuthUI) try { syncAuthUI(); } catch (e) {}
-            const tail = lifetime ? '（终身有效）' : (!isNaN(days) && days > 0 ? `（剩余 ${days} 天）` : '（已授权）');
+            const tail = meta.lifetime ? '（终身有效）' : (!isNaN(meta.days) && meta.days > 0 ? `（剩余 ${meta.days} 天）` : '（已授权）');
             return { ok: true, msg: '✅ ' + (res.msg || '验证通过') + tail };
         }
         return { ok: false, msg: '❌ ' + (res.msg || '验证失败') };
     }
+
+    function lockAuth(reason) {
+        authState.ok = false;
+        authState.sessionToken = '';
+        authState.nonce = '';
+        authState.sign = '';
+        authState.tokenExp = 0;
+        stopHB();
+        if (isRunning && typeof stopClicking === 'function') stopClicking();
+        if (syncAuthUI) try { syncAuthUI(); } catch (e) {}
+        if (reason) {
+            setStatus('⚠️ ' + reason, '');
+            addLog('⚠️ ' + reason, 'err');
+        }
+    }
+
     function startHB() {
-        stopHB(); hbFail = 0;
+        stopHB();
+        authState.hbFail = 0;
         heartbeatTimer = setInterval(async () => {
-            if (!authorized || !authCode) return;
-            const r = await verify(authCode);
-            if (r && r.ok) { hbFail = 0; return; }
-            if (++hbFail >= HB_FAIL) {
-                authorized = false; stopHB();
-                if (typeof stopClicking === 'function') stopClicking();
-                if (syncAuthUI) try { syncAuthUI(); } catch (e) {}
-                setStatus('⚠️ 网络异常，卡密已保留', '');
-                addLog('⚠️ 心跳失败（已保留卡密）', 'err');
+            if (!authState.ok || !authState.code) return;
+
+            let r = await verify(authState.code);
+
+            if (r && r.ok) {
+                applyVerifySuccess(authState.code, r);
+                authState.hbFail = 0;
+                return;
+            }
+
+            if (r && (r.relogin || r.code === 'token_invalid')) {
+                authState.sessionToken = '';
+                authState.nonce = '';
+                authState.sign = '';
+                const r2 = await verify(authState.code);
+                if (r2 && r2.ok) {
+                    applyVerifySuccess(authState.code, r2);
+                    authState.hbFail = 0;
+                    return;
+                }
+                r = r2;
+            }
+
+            if (r && !r.ok && ++authState.hbFail >= HB_FAIL) {
+                lockAuth('授权校验失败，请重新验证卡密');
             }
         }, HB_MS);
     }
-    function stopHB() { if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; } hbFail = 0; }
+
+    function stopHB() {
+        if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+        authState.hbFail = 0;
+    }
+
+    async function ensureSessionValid() {
+        if (isAuthorized()) return true;
+        if (!authState.code) return false;
+
+        let r = await verify(authState.code);
+
+        if (r && (r.relogin || r.code === 'token_invalid')) {
+            authState.sessionToken = '';
+            authState.nonce = '';
+            authState.sign = '';
+            r = await verify(authState.code);
+        }
+
+        if (r && r.ok) {
+            applyVerifySuccess(authState.code, r);
+            if (!heartbeatTimer) startHB();
+            if (syncAuthUI) try { syncAuthUI(); } catch (e) {}
+            return true;
+        }
+
+        if (r && !r.ok) {
+            lockAuth('授权会话已过期，请重新验证');
+            return false;
+        }
+
+        setStatus('⚠️ 网络异常，暂无法续验会话', '');
+        addLog('⚠️ 续验会话网络异常，卡密已保留', 'err');
+        return false;
+    }
+
     async function loadAuth() {
         let saved = '';
         try { saved = (localStorage.getItem(K.AUTH) || '').trim(); } catch (e) { return; }
         if (!saved) return;
-        const ex = parseInt(localStorage.getItem(K.EXP) || '0', 10);
-        if (ex && ex < Date.now()) { try { localStorage.removeItem(K.AUTH); localStorage.removeItem(K.EXP); } catch (e) {} return; }
-        const r = await verify(saved);
-        if (!r || !r.ok) { authCode = saved; return; }
-        authCode = saved; authorized = true; startHB();
+
+        const exRaw = localStorage.getItem(K.EXP) || '';
+        if (exRaw && exRaw !== 'lifetime') {
+            const ex = parseInt(exRaw, 10);
+            if (ex && ex < Date.now()) {
+                try { localStorage.removeItem(K.AUTH); localStorage.removeItem(K.EXP); } catch (e) {}
+                authState.code = '';
+                return;
+            }
+        }
+
+        let r = await verify(saved);
+        if (r && (r.relogin || r.code === 'token_invalid')) {
+            authState.sessionToken = '';
+            authState.nonce = '';
+            authState.sign = '';
+            r = await verify(saved);
+        }
+
+        if (!r || !r.ok) {
+            authState.code = saved;
+            authState.ok = false;
+            return;
+        }
+
+        applyVerifySuccess(saved, r);
+        startHB();
     }
 
     /* ===== 配置 ===== */
@@ -250,51 +451,91 @@
             if (typeof c.autoPlayVideo === 'boolean') autoPlayVideo = c.autoPlayVideo;
             if (SPEEDS.includes(c.videoSpeed)) videoSpeed = c.videoSpeed;
             if (typeof c.maxClicks === 'number' && c.maxClicks >= 0) maxClicks = c.maxClicks;
+            if (typeof c.intervalIdx === 'number' && c.intervalIdx >= 0 && c.intervalIdx < INTERVAL_PRESETS.length) {
+                intervalIdx = c.intervalIdx;
+            }
         } catch (e) {}
     }
-    const saveCfg = () => { try { localStorage.setItem(K.CFG, JSON.stringify({ autoPlayVideo, videoSpeed, maxClicks })); } catch (e) {} };
+    const saveCfg = () => {
+        try {
+            localStorage.setItem(K.CFG, JSON.stringify({ autoPlayVideo, videoSpeed, maxClicks, intervalIdx }));
+        } catch (e) {}
+    };
 
     function getAllRoots() { return [document]; }
 
-    const reportErr = (tag, err, log) => { console.warn(`[QCC] ${tag}:`, err); if (log) addLog(`⚠️ ${tag}：${(err && err.message) || err}`, 'err'); };
+    const reportErr = (tag, err, log) => {
+        console.error(`[QCC] ${tag}:`, err);
+        if (log) addLog(`⚠️ ${tag}：${(err && err.message) || err}`, 'err');
+    };
+
     function realClick(el) {
         if (!el) return false;
         try {
             const r0 = el.getBoundingClientRect();
             if (r0.top < 0 || r0.bottom > innerHeight || r0.left < 0 || r0.right > innerWidth) {
-                try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) { try { el.scrollIntoView(); } catch (e2) {} }
+                try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }
+                catch (e) { try { el.scrollIntoView(); } catch (e2) {} }
             }
         } catch (e) {}
         let r;
         try { r = el.getBoundingClientRect(); } catch (e) { r = { left: 0, top: 0, width: 1, height: 1 }; }
         const x = r.left + r.width / 2, y = r.top + r.height / 2;
-        const base = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, detail: 1 };
+        const base = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: x, clientY: y, screenX: x, screenY: y, button: 0, detail: 1
+        };
         try {
-            if (window.PointerEvent) { try { el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, { buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true }))); } catch (e) {} }
+            if (window.PointerEvent) {
+                try {
+                    el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, {
+                        buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true
+                    })));
+                } catch (e) {}
+            }
             el.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, base, { buttons: 1 })));
             el.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, base, { buttons: 0 })));
             el.dispatchEvent(new MouseEvent('click', Object.assign({}, base, { buttons: 0 })));
         } catch (e) { return false; }
         return true;
     }
-    const pickClick = el => { let c = el; for (let i = 0; i < 4 && c; i++) { try { if (getComputedStyle(c).cursor === 'pointer') return c; } catch (e) {} c = c.parentElement; } return el; };
+
+    const pickClick = el => {
+        let c = el;
+        for (let i = 0; i < 4 && c; i++) {
+            try { if (getComputedStyle(c).cursor === 'pointer') return c; } catch (e) {}
+            c = c.parentElement;
+        }
+        return el;
+    };
+
     const isBold = el => {
         if (!el || el.nodeType !== 1) return false;
         const t = (el.tagName || '').toUpperCase();
         if (t === 'STRONG' || t === 'B' || /^H[1-6]$/.test(t)) return true;
-        try { const n = parseInt(getComputedStyle(el).fontWeight, 10) || 0; return n >= 600; } catch (e) { return false; }
+        try { const n = parseInt(getComputedStyle(el).fontWeight, 10) || 0; return n >= 600; }
+        catch (e) { return false; }
     };
-    const randDelay = () => Math.round((Math.random() * (RAND_MAX - RAND_MIN) + RAND_MIN) * 1000);
+
+    const randDelay = () => {
+        const p = INTERVAL_PRESETS[intervalIdx] || INTERVAL_PRESETS[1];
+        return Math.round((Math.random() * (p.max - p.min) + p.min) * 1000);
+    };
 
     const workerSrc = `let t=null;self.onmessage=e=>{if(e.data.cmd==='start'){if(t)clearInterval(t);t=setInterval(()=>self.postMessage({tick:1}),e.data.ms||1000);}else if(e.data.cmd==='stop'){if(t){clearInterval(t);t=null;}}};`;
     let worker = null;
     const getWorker = () => {
         if (worker) return worker;
-        try { worker = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'application/javascript' }))); } catch (e) { worker = null; }
+        try { worker = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'application/javascript' }))); }
+        catch (e) { worker = null; }
         return worker;
     };
+
     let delayResolve = null, delayTimer = null;
-    function interruptDelay() { if (delayTimer) { clearTimeout(delayTimer); delayTimer = null; } if (delayResolve) { const r = delayResolve; delayResolve = null; r(); } }
+    function interruptDelay() {
+        if (delayTimer) { clearTimeout(delayTimer); delayTimer = null; }
+        if (delayResolve) { const r = delayResolve; delayResolve = null; r(); }
+    }
     function waitDelay(ms) {
         return new Promise(res => {
             delayResolve = () => { delayResolve = null; res(); };
@@ -308,11 +549,18 @@
                     }
                 };
                 w.addEventListener('message', h, { once: true });
-                try { w.postMessage({ cmd: 'start', ms }); } catch (e) {
+                try { w.postMessage({ cmd: 'start', ms }); }
+                catch (e) {
                     try { w.removeEventListener('message', h); } catch (e2) {}
-                    delayTimer = setTimeout(() => { if (delayResolve) { const r = delayResolve; delayResolve = null; r(); } }, ms);
+                    delayTimer = setTimeout(() => {
+                        if (delayResolve) { const r = delayResolve; delayResolve = null; r(); }
+                    }, ms);
                 }
-            } else delayTimer = setTimeout(() => { if (delayResolve) { const r = delayResolve; delayResolve = null; r(); } }, ms);
+            } else {
+                delayTimer = setTimeout(() => {
+                    if (delayResolve) { const r = delayResolve; delayResolve = null; r(); }
+                }, ms);
+            }
         });
     }
 
@@ -320,6 +568,7 @@
     let keepAudio = null, wakeLock = null, visPatched = false, pauseHardPatched = false;
     let superTimer = null, markerTimer = null, recoverCount = 0;
     const vMeta = new WeakMap();
+
     function patchVisibility() { if (visPatched) return; visPatched = true; fakeFocus(); }
     function patchPause() {
         if (window.__QCC_PAUSE__) return;
@@ -334,7 +583,8 @@
         } catch (e) {}
     }
     function patchPauseHard() {
-        if (pauseHardPatched) return; pauseHardPatched = true;
+        if (pauseHardPatched) return;
+        pauseHardPatched = true;
         try {
             const cur = HTMLMediaElement.prototype.pause;
             HTMLMediaElement.prototype.pause = function () {
@@ -343,22 +593,30 @@
                 return cur.call(this);
             };
             Object.defineProperty(HTMLMediaElement.prototype, 'paused', {
-                get: function() {
-                    if (isRunning && this.tagName === 'VIDEO') return false;
+                get: function () {
+                    if (isRunning && (this.tagName === 'VIDEO' || this.tagName === 'AUDIO')) return false;
                     return Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'paused').get.call(this);
                 },
                 configurable: true
             });
         } catch (e) {}
     }
-    function markVideos() { try { document.querySelectorAll('video').forEach(v => { if (!vMeta.has(v)) vMeta.set(v, { last: 0, stuck: 0, giveUp: false }); }); } catch (e) {} }
+    function markVideos() {
+        try {
+            document.querySelectorAll('video, audio').forEach(v => {
+                if (!vMeta.has(v)) vMeta.set(v, { last: 0, stuck: 0, giveUp: false });
+            });
+        } catch (e) {}
+    }
     function startSuperKA() {
         if (superTimer) return;
-        patchPauseHard(); markVideos(); recoverCount = 0;
+        patchPauseHard();
+        markVideos();
+        recoverCount = 0;
         superTimer = setInterval(() => {
             if (!isRunning) return;
             try {
-                document.querySelectorAll('video').forEach(v => {
+                document.querySelectorAll('video, audio').forEach(v => {
                     let m = vMeta.get(v);
                     if (!m) { m = { last: 0, stuck: 0, giveUp: false }; vMeta.set(v, m); }
                     if (m.giveUp) return;
@@ -366,19 +624,71 @@
                     m.stuck = (m.last === ct) ? m.stuck + 1 : 0;
                     m.last = ct;
                     if (v.paused && !v.ended && ct > 0) { recoverCount++; v.play().catch(() => {}); }
-                    if (m.stuck >= 30 && !m.giveUp) { m.giveUp = true; addLog('⚠️ 视频卡顿', 'err'); }
+                    if (m.stuck >= 30 && !m.giveUp) { m.giveUp = true; addLog('⚠️ 媒体卡顿', 'err'); }
                 });
             } catch (e) {}
         }, 1000);
         markerTimer = setInterval(markVideos, 5000);
     }
-    function stopSuperKA() { if (superTimer) { clearInterval(superTimer); superTimer = null; } if (markerTimer) { clearInterval(markerTimer); markerTimer = null; } recoverCount = 0; }
-    function startMediaSession() { try { if ('mediaSession' in navigator) { navigator.mediaSession.playbackState = 'playing'; try { navigator.mediaSession.metadata = new MediaMetadata({ title: '学习视频', artist: '国开' }); } catch (e) {} } } catch (e) {} }
-    async function reqWakeLock() { try { if ('wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; if (isRunning) setTimeout(reqWakeLock, 1000); }); } } catch (e) {} }
-    function startKA() { if (keepAudio) return; try { const ctx = new (window.AudioContext || window.webkitAudioContext)(); if (ctx.state === 'suspended') ctx.resume().catch(() => {}); const osc = ctx.createOscillator(), g = ctx.createGain(); osc.type = 'sine'; osc.frequency.value = 440; g.gain.value = 0.00005; osc.connect(g).connect(ctx.destination); osc.start(); const rt = setInterval(() => { try { if (ctx.state === 'suspended') ctx.resume().catch(() => {}); } catch (e) {} }, 30000); keepAudio = { ctx, osc, rt }; } catch (e) {} }
-    function stopKA() { try { if (keepAudio) { clearInterval(keepAudio.rt); keepAudio.osc.stop(); keepAudio.ctx.close(); } } catch (e) {} keepAudio = null; }
+    function stopSuperKA() {
+        if (superTimer) { clearInterval(superTimer); superTimer = null; }
+        if (markerTimer) { clearInterval(markerTimer); markerTimer = null; }
+        recoverCount = 0;
+    }
+    function startMediaSession() {
+        try {
+            if ('mediaSession' in navigator) {
+                navigator.mediaSession.playbackState = 'playing';
+                try {
+                    navigator.mediaSession.metadata = new MediaMetadata({ title: '学习音频/视频', artist: '国开' });
+                } catch (e) {}
+            }
+        } catch (e) {}
+    }
+    async function reqWakeLock() {
+        try {
+            if ('wakeLock' in navigator && !wakeLock) {
+                wakeLock = await navigator.wakeLock.request('screen');
+                wakeLock.addEventListener('release', () => {
+                    wakeLock = null;
+                    if (isRunning) setTimeout(reqWakeLock, 1000);
+                });
+            }
+        } catch (e) {}
+    }
+    function startKA() {
+        if (keepAudio) return;
+        try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+            const osc = ctx.createOscillator(), g = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.value = 440;
+            g.gain.value = 0.00005;
+            osc.connect(g).connect(ctx.destination);
+            osc.start();
+            const rt = setInterval(() => {
+                try { if (ctx.state === 'suspended') ctx.resume().catch(() => {}); } catch (e) {}
+            }, 30000);
+            keepAudio = { ctx, osc, rt };
+        } catch (e) {}
+    }
+    function stopKA() {
+        try {
+            if (keepAudio) {
+                clearInterval(keepAudio.rt);
+                keepAudio.osc.stop();
+                keepAudio.ctx.close();
+            }
+        } catch (e) {}
+        keepAudio = null;
+    }
     function enableKA() { patchVisibility(); patchPause(); startMediaSession(); startKA(); reqWakeLock(); startSuperKA(); }
-    function disableKA() { stopKA(); try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch (e) {} stopSuperKA(); }
+    function disableKA() {
+        stopKA();
+        try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch (e) {}
+        stopSuperKA();
+    }
 
     /* ===== 全局状态 ===== */
     let panel, statusEl, statusTextEl, listCountEl;
@@ -389,23 +699,46 @@
     const clickCountMap = new WeakMap();
     const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-    function calcScale() { const w = innerWidth, h = innerHeight; let s = w >= 3600 ? 1.40 : w >= 2800 ? 1.25 : w >= 2200 ? 1.10 : w >= 1920 ? 1.00 : w >= 1600 ? 0.92 : w >= 1400 ? 0.85 : w >= 1200 ? 0.78 : 0.72; if (h < 720 && s > 0.9) s = 0.9; if (h < 600 && s > 0.8) s = 0.8; return s * UI_SCALE; }
-    function applyScale() { if (!panel) return; const s = calcScale(); if ('zoom' in panel.style) panel.style.zoom = s; else { panel.style.transformOrigin = 'top right'; panel.style.transform = `scale(${s})`; } }
+    function calcScale() {
+        const w = innerWidth, h = innerHeight;
+        let s = w >= 3600 ? 1.40 : w >= 2800 ? 1.25 : w >= 2200 ? 1.10 : w >= 1920 ? 1.00 : w >= 1600 ? 0.92 : w >= 1400 ? 0.85 : w >= 1200 ? 0.78 : 0.72;
+        if (h < 720 && s > 0.9) s = 0.9;
+        if (h < 600 && s > 0.8) s = 0.8;
+        return s * UI_SCALE;
+    }
+    function applyScale() {
+        if (!panel) return;
+        const s = calcScale();
+        if ('zoom' in panel.style) panel.style.zoom = s;
+        else {
+            panel.style.transformOrigin = 'top right';
+            panel.style.transform = `scale(${s})`;
+        }
+    }
 
     /* ===== 统计 ===== */
     const runStats = { start: 0, last: 0, vCount: 0, vSec: 0 };
     let logEntries = [], logListEl = null, statRT = null, statV = null, statVC = null, statC = null;
     let logTimer = null;
     const _vRec = new WeakSet();
-    const fmtHMS = s => { s = Math.max(0, Math.floor(s || 0)); return `${String(Math.floor(s / 3600)).padStart(2, '0')}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
-    const fmtMS = s => { s = Math.max(0, s || 0); if (s < 60) return `${s.toFixed(0)}秒`; const m = s / 60; return m < 60 ? `${m.toFixed(1)}分钟` : `${Math.floor(m / 60)}小时${(m % 60).toFixed(0)}分`; };
+    const fmtHMS = s => {
+        s = Math.max(0, Math.floor(s || 0));
+        return `${String(Math.floor(s / 3600)).padStart(2, '0')}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    };
+    const fmtMS = s => {
+        s = Math.max(0, s || 0);
+        if (s < 60) return `${s.toFixed(0)}秒`;
+        const m = s / 60;
+        return m < 60 ? `${m.toFixed(1)}分钟` : `${Math.floor(m / 60)}小时${(m % 60).toFixed(0)}分`;
+    };
     function addLog(text, type) {
         const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         logEntries.push({ time, text, type: type || '' });
         if (logEntries.length > LOG_MAX) { logEntries.shift(); renderLog(); return; }
         if (!logListEl) return;
         if (logEntries.length === 1) logListEl.innerHTML = '';
-        const row = document.createElement('div'); row.className = 'qcc-log-item' + (type ? ' ' + type : '');
+        const row = document.createElement('div');
+        row.className = 'qcc-log-item' + (type ? ' ' + type : '');
         const t = document.createElement('span'); t.className = 'qcc-log-time'; t.textContent = time;
         const x = document.createElement('span'); x.className = 'qcc-log-text'; x.textContent = text;
         row.append(t, x);
@@ -427,32 +760,55 @@
         statVC.textContent = runStats.vCount + '个';
         statC.textContent = clickedTotal + '次';
     }
-    function resetStats() { logEntries = []; runStats.vCount = 0; runStats.vSec = 0; runStats.last = 0; if (isRunning) runStats.start = Date.now(); clickedTotal = 0; renderLog(); updateStats(); }
+    function resetStats() {
+        logEntries = [];
+        runStats.vCount = 0; runStats.vSec = 0; runStats.last = 0;
+        if (isRunning) runStats.start = Date.now();
+        clickedTotal = 0;
+        renderLog(); updateStats();
+    }
     function recVideo(video, sec) {
         if (!video || _vRec.has(video)) return;
         _vRec.add(video);
         let w = sec;
-        if (typeof w !== 'number' || !isFinite(w) || w < 1) { try { const ct = video.currentTime || 0, d = video.duration; w = (isFinite(d) && d > 0) ? Math.min(ct, d) : ct; } catch (e) { w = 0; } }
+        if (typeof w !== 'number' || !isFinite(w) || w < 1) {
+            try {
+                const ct = video.currentTime || 0, d = video.duration;
+                w = (isFinite(d) && d > 0) ? Math.min(ct, d) : ct;
+            } catch (e) { w = 0; }
+        }
         if (!isFinite(w) || w < 1) return;
-        runStats.vSec += w; runStats.vCount++;
-        addLog(`🎬 视频完成 +${fmtMS(w)}（累计 ${fmtMS(runStats.vSec)} / ${runStats.vCount}个）`, 'ok');
+        runStats.vSec += w;
+        runStats.vCount++;
+        addLog(`🎬 媒体完成 +${fmtMS(w)}（累计 ${fmtMS(runStats.vSec)} / ${runStats.vCount}个）`, 'ok');
         updateStats();
     }
     function updateAuthTime() {
         const at = document.getElementById('qcc-auth-time');
         if (!at) return;
         let info;
-        if (!authorized) info = authCode ? { text: '待验证', cls: 'warn' } : { text: '未授权', cls: '' };
-        else {
+        if (!authState.ok) {
+            info = authState.code ? { text: '待验证', cls: 'warn' } : { text: '未授权', cls: '' };
+        } else if (!isAuthorized()) {
+            info = { text: '会话续验中', cls: 'warn' };
+        } else {
             const raw = localStorage.getItem(K.EXP) || '';
-            if (raw === 'lifetime') info = { text: 'VIP · 终身有效', cls: 'ok' };
-            else {
+            if (raw === 'lifetime') {
+                info = { text: 'VIP · 终身有效', cls: 'ok' };
+            } else {
                 const ex = parseInt(raw, 10);
                 if (!ex || ex <= 0) info = { text: 'VIP · 已授权', cls: 'ok' };
                 else {
                     const left = ex - Date.now();
                     if (left <= 0) info = { text: 'VIP · 已过期', cls: 'err' };
-                    else { const d = Math.ceil(left / 864e5); if (d > 30) { const dt = new Date(ex); info = { text: `VIP · 至 ${dt.getFullYear()}/${String(dt.getMonth() + 1).padStart(2, '0')}/${String(dt.getDate()).padStart(2, '0')}`, cls: 'ok' }; } else if (d > 3) info = { text: `VIP · 剩余 ${d} 天`, cls: 'ok' }; else info = { text: `VIP · 仅剩 ${d} 天`, cls: 'warn' }; }
+                    else {
+                        const d = Math.ceil(left / 864e5);
+                        if (d > 30) {
+                            const dt = new Date(ex);
+                            info = { text: `VIP · 至 ${dt.getFullYear()}/${String(dt.getMonth() + 1).padStart(2, '0')}/${String(dt.getDate()).padStart(2, '0')}`, cls: 'ok' };
+                        } else if (d > 3) info = { text: `VIP · 剩余 ${d} 天`, cls: 'ok' };
+                        else info = { text: `VIP · 仅剩 ${d} 天`, cls: 'warn' };
+                    }
                 }
             }
         }
@@ -460,16 +816,39 @@
         at.className = 'qcc-auth-time' + (info.cls ? ' ' + info.cls : '');
     }
 
-    function setStatus(text, cls) { if (!statusTextEl) return; statusTextEl.textContent = text; statusEl.className = 'qcc-status' + (cls ? ' ' + cls : ''); }
-    function getElText(el) { if (!el) return '未知元素'; const t = (el.textContent || '').trim().replace(/\s+/g, ' '); return t ? (t.length > 30 ? t.slice(0, 30) + '…' : t) : `[${(el.tagName || 'el').toLowerCase()}]`; }
+    function setStatus(text, cls) {
+        if (!statusTextEl) return;
+        statusTextEl.textContent = text;
+        statusEl.className = 'qcc-status' + (cls ? ' ' + cls : '');
+    }
+    function getElText(el) {
+        if (!el) return '未知元素';
+        const t = (el.textContent || '').trim().replace(/\s+/g, ' ');
+        return t ? (t.length > 30 ? t.slice(0, 30) + '…' : t) : `[${(el.tagName || 'el').toLowerCase()}]`;
+    }
     function renderList() { if (!listCountEl) return; listCountEl.textContent = selectedEls.length + '个'; }
-    function clearClickHighlight() { if (clickHighlightTimer) { clearInterval(clickHighlightTimer); clickHighlightTimer = null; } try { document.querySelectorAll('.qcc-clicking').forEach(x => x.classList.remove('qcc-clicking')); } catch (e) {} currentClickingEl = null; }
-    function clearSelected() { clearClickHighlight(); selectedEls.forEach(el => { try { el.classList.remove('qcc-pick-selected'); } catch (e) {} }); selectedEls = []; renderList(); }
+    function clearClickHighlight() {
+        if (clickHighlightTimer) { clearInterval(clickHighlightTimer); clickHighlightTimer = null; }
+        try { document.querySelectorAll('.qcc-clicking').forEach(x => x.classList.remove('qcc-clicking')); } catch (e) {}
+        currentClickingEl = null;
+    }
+    function clearSelected() {
+        clearClickHighlight();
+        selectedEls.forEach(el => { try { el.classList.remove('qcc-pick-selected'); } catch (e) {} });
+        selectedEls = [];
+        renderList();
+    }
     function updateRunButtons() {
         const b1 = document.getElementById('qcc-start'), b2 = document.getElementById('qcc-stop'), b3 = document.getElementById('qcc-pause');
-        if (b1) { b1.disabled = isRunning; b1.innerHTML = preparing ? '<span class="qcc-btn-icon">⏳</span> 准备中…' : '<span class="qcc-btn-icon">▶</span> 开始'; }
+        if (b1) {
+            b1.disabled = isRunning;
+            b1.innerHTML = preparing ? '<span class="qcc-btn-icon">⏳</span> 准备中…' : '<span class="qcc-btn-icon">▶</span> 开始';
+        }
         if (b2) b2.disabled = false;
-        if (b3) { b3.disabled = !isRunning || preparing; b3.innerHTML = isPaused ? '<span class="qcc-btn-icon">▶</span> 继续' : '<span class="qcc-btn-icon">⏸</span> 暂停'; }
+        if (b3) {
+            b3.disabled = !isRunning || preparing;
+            b3.innerHTML = isPaused ? '<span class="qcc-btn-icon">▶</span> 继续' : '<span class="qcc-btn-icon">⏸</span> 暂停';
+        }
     }
 
     let manualPicking = false, hoverEl = null, overH = null, clickH = null;
@@ -485,11 +864,21 @@
         }
         return el;
     }
-    function updatePickBtn() { const b = document.getElementById('qcc-auto-pick'); if (!b) return; b.innerHTML = manualPicking ? '<span class="qcc-btn-icon">✋</span> 退出选择' : '<span class="qcc-btn-icon">👆</span> 手动选择'; }
+    function updatePickBtn() {
+        const b = document.getElementById('qcc-auto-pick');
+        if (!b) return;
+        b.innerHTML = manualPicking ? '<span class="qcc-btn-icon">✋</span> 退出选择' : '<span class="qcc-btn-icon">👆</span> 手动选择';
+    }
     function enterPick() {
         if (manualPicking) return;
         manualPicking = true;
-        overH = e => { const el = pickTarget(e.target); if (!el || hoverEl === el) return; if (hoverEl) try { hoverEl.classList.remove('qcc-manual-hover'); } catch (e) {} hoverEl = el; try { el.classList.add('qcc-manual-hover'); } catch (e) {} };
+        overH = e => {
+            const el = pickTarget(e.target);
+            if (!el || hoverEl === el) return;
+            if (hoverEl) try { hoverEl.classList.remove('qcc-manual-hover'); } catch (e) {}
+            hoverEl = el;
+            try { el.classList.add('qcc-manual-hover'); } catch (e) {}
+        };
         clickH = e => {
             if (panel && panel.contains(e.target)) return;
             e.preventDefault(); e.stopPropagation();
@@ -514,10 +903,17 @@
         if (hoverEl) { try { hoverEl.classList.remove('qcc-manual-hover'); } catch (e) {} hoverEl = null; }
         try { document.body.style.cursor = ''; } catch (e) {}
         updatePickBtn();
-        if (clear) { const n = selectedEls.length; clearSelected(); setStatus(n > 0 ? `已退出选择，已清空 ${n} 个元素` : '已退出选择', ''); if (n > 0) addLog(`🗑️ 已退出选择，清空 ${n} 个元素`, ''); }
-        else setStatus(selectedEls.length > 0 ? `已退出选择，保留 ${selectedEls.length} 个元素` : '已退出选择', '');
+        if (clear) {
+            const n = selectedEls.length;
+            clearSelected();
+            setStatus(n > 0 ? `已退出选择，已清空 ${n} 个元素` : '已退出选择', '');
+            if (n > 0) addLog(`🗑️ 已退出选择，清空 ${n} 个元素`, '');
+        } else {
+            setStatus(selectedEls.length > 0 ? `已退出选择，保留 ${selectedEls.length} 个元素` : '已退出选择', '');
+        }
     }
 
+    /* ===== 展开目录 ===== */
     async function expandAll() {
         if (expanding) return;
         expanding = true;
@@ -530,23 +926,43 @@
             for (let loop = 0; loop < EXPAND_LOOPS; loop++) {
                 if (Date.now() > dl) break;
                 const arrows = [], seen = new Set();
-                let items;
-                try { items = document.querySelectorAll('[class*="sub-menu-title"]'); } catch (e) { items = []; }
+                let items = [];
+                try {
+                    items = document.querySelectorAll('[class*="sub-menu-title"], [class*="chapter-title"], [class*="section-title"]');
+                } catch (e) {}
+
                 for (const el of items) {
                     if (seen.has(el) || once.has(el) || (panel && panel.contains(el))) continue;
                     seen.add(el);
-                    const svg = el.querySelector('svg.svg-icon');
-                    if (!svg) continue;
-                    const s = svg.getAttribute('style') || '';
-                    if (s.includes('rotate(180deg)')) continue;
-                    arrows.push({ svg, parent: el });
+
+                    const icon = el.querySelector('svg.svg-icon, svg, img[src*="icon"]');
+                    if (!icon) continue;
+
+                    const style = icon.getAttribute('style') || '';
+                    const cls = icon.getAttribute('class') || '';
+                    if (style.includes('rotate(180deg)') || /(?:^|\s)(?:is-open|opened|expanded|open)(?:\s|$)/i.test(cls)) continue;
+
+                    arrows.push({ icon, parent: el });
                 }
+
                 if (!arrows.length) break;
                 setStatus(`展开中… 剩 ${arrows.length} 个，已点 ${total}`, 'running');
-                for (const { svg, parent } of arrows) {
+
+                for (const { icon, parent } of arrows) {
                     if (Date.now() > dl) break;
-                    if (!svg.isConnected) continue;
-                    try { realClick(svg); total++; once.add(parent); } catch (e) {}
+                    if (!parent.isConnected || !icon.isConnected) continue;
+
+                    try {
+                        realClick(icon);
+                        total++;
+                        once.add(parent);
+                    } catch (e) {
+                        try {
+                            realClick(parent);
+                            total++;
+                            once.add(parent);
+                        } catch (e2) {}
+                    }
                     await sleep(EXPAND_GAP);
                 }
                 await sleep(EXPAND_LOOP_GAP);
@@ -623,18 +1039,36 @@
         } finally { picking = false; }
     }
 
-    let autoPlayVideo = false, videoSpeed = 2;
+    let autoPlayVideo = false, videoSpeed = 1;
+
     function allVideos() {
         const out = [], seen = new Set();
-        const add = vs => { for (const v of vs) if (v.isConnected && !seen.has(v)) { seen.add(v); out.push(v); } };
-        for (const root of getAllRoots()) { let vs; try { vs = root.querySelectorAll('video'); } catch (e) { continue; } add(vs); }
+        const add = vs => {
+            for (const v of vs) {
+                if (v.isConnected && !seen.has(v)) { seen.add(v); out.push(v); }
+            }
+        };
+        for (const root of getAllRoots()) {
+            let vs;
+            try { vs = root.querySelectorAll('video, audio'); } catch (e) { continue; }
+            add(vs);
+        }
         const docs = [document];
         for (let i = 0; i < docs.length; i++) {
             let ifs;
             try { ifs = docs[i].querySelectorAll('iframe'); } catch (e) { continue; }
-            for (const f of ifs) { try { const d = f.contentDocument; if (d && !docs.includes(d)) docs.push(d); } catch (e) {} }
+            for (const f of ifs) {
+                try {
+                    const d = f.contentDocument;
+                    if (d && !docs.includes(d)) docs.push(d);
+                } catch (e) {}
+            }
         }
-        for (const d of docs) { let vs; try { vs = d.querySelectorAll('video'); } catch (e) { continue; } add(vs); }
+        for (const d of docs) {
+            let vs;
+            try { vs = d.querySelectorAll('video, audio'); } catch (e) { continue; }
+            add(vs);
+        }
         return out;
     }
     const vKey = v => (v.currentSrc || v.src || '') + '::' + (v.getAttribute('data-src') || '');
@@ -642,7 +1076,10 @@
     async function waitNewVideo(oldKeys, maxMs) {
         const st = Date.now();
         while (Date.now() - st < maxMs) {
-            for (const v of allVideos()) { const k = vKey(v); if (k && !oldKeys.has(k)) return v; }
+            for (const v of allVideos()) {
+                const k = vKey(v);
+                if (k && !oldKeys.has(k)) return v;
+            }
             await sleep(V_POLL);
         }
         return null;
@@ -657,52 +1094,93 @@
     }
 
     async function playVideo(video) {
-        if (!authorized) return false;
+        if (!await ensureSessionValid()) return false;
         await waitMeta(video, 8000);
+
+        const isAudio = video.tagName.toLowerCase() === 'audio';
         const realSpeed = videoSpeed;
         const fr = () => { try { if (video.playbackRate !== realSpeed) video.playbackRate = realSpeed; } catch (e) {} };
         const fm = () => { try { video.muted = true; video.volume = 0; } catch (e) {} };
-        const pressSpace = () => { try { const ev = new KeyboardEvent('keydown', { key: ' ', code: 'Space', keyCode: 32, bubbles: true, cancelable: true }); video.dispatchEvent(ev); document.body.dispatchEvent(ev); } catch (e) {} };
+        const pressSpace = () => {
+            try {
+                const ev = new KeyboardEvent('keydown', { key: ' ', code: 'Space', keyCode: 32, bubbles: true, cancelable: true });
+                video.dispatchEvent(ev);
+                document.body.dispatchEvent(ev);
+            } catch (e) {}
+        };
+
         const forceClickUI = () => {
             try {
                 const r = video.getBoundingClientRect();
-                const blEl = document.elementFromPoint(r.left + 30, r.bottom - 20);
+                const blEl = document.elementFromPoint(r.left + 20, r.bottom - 10);
                 if (blEl) realClick(blEl);
-                realClick(video); 
+                if (isAudio) {
+                    const leftEl = document.elementFromPoint(r.left + 15, r.top + r.height / 2);
+                    if (leftEl) realClick(leftEl);
+                }
+                realClick(video);
                 if (video.parentElement) realClick(video.parentElement);
+                const selectors = ['.vjs-big-play-button', '.prism-big-play-btn', '.prism-play-btn', '.audio-play-btn', '.xgplayer-start', '.play-btn'];
+                for (const sel of selectors) {
+                    const btn = document.querySelector(sel);
+                    if (btn) realClick(btn);
+                }
             } catch (e) {}
         };
+
         pressSpace();
         forceClickUI();
         await sleep(500);
-        
-        const onPause = () => { 
-            if (!isRunning) return; 
-            setTimeout(() => { 
-                if (video.paused && video.isConnected && isRunning) { 
+
+        const onPause = () => {
+            if (!isRunning) return;
+            setTimeout(() => {
+                if (video.paused && video.isConnected && isRunning) {
                     addLog('⚠️ 播放器被强行暂停，尝试唤醒...', 'err');
                     pressSpace();
                     forceClickUI();
-                    video.play().catch(() => {}); 
-                } 
-            }, 200); 
+                    video.play().catch(() => {});
+                }
+            }, 200);
         };
         const onRC = () => { if (video.playbackRate !== realSpeed) fr(); };
         const onVC = () => fm();
         let watched = 0, lastCT = 0;
-        const onTU = () => { const ct = video.currentTime || 0; const d = ct - lastCT; if (d > 0 && d < 2) watched += d; lastCT = ct; };
+        const onTU = () => {
+            const ct = video.currentTime || 0;
+            const d = ct - lastCT;
+            if (d > 0 && d < 2) watched += d;
+            lastCT = ct;
+        };
         video.addEventListener('ratechange', onRC);
         video.addEventListener('pause', onPause);
         video.addEventListener('volumechange', onVC);
         video.addEventListener('timeupdate', onTU);
         const rt = setInterval(fr, 500);
-        const kt = setInterval(() => { 
-            if (!isRunning) return; 
-            try { if (video.paused && !video.ended && video.isConnected) { pressSpace(); forceClickUI(); video.play().catch(() => {}); } fm(); fr(); } catch (e) {} 
+        const kt = setInterval(() => {
+            if (!isRunning) return;
+            try {
+                if (video.paused && !video.ended && video.isConnected) {
+                    pressSpace();
+                    forceClickUI();
+                    video.play().catch(() => {});
+                }
+                fm(); fr();
+            } catch (e) {}
         }, 2000);
-        const cleanup = () => { video.removeEventListener('ratechange', onRC); video.removeEventListener('pause', onPause); video.removeEventListener('volumechange', onVC); video.removeEventListener('timeupdate', onTU); clearInterval(rt); clearInterval(kt); };
+        const cleanup = () => {
+            video.removeEventListener('ratechange', onRC);
+            video.removeEventListener('pause', onPause);
+            video.removeEventListener('volumechange', onVC);
+            video.removeEventListener('timeupdate', onTU);
+            clearInterval(rt);
+            clearInterval(kt);
+        };
         try { fm(); fr(); await video.play(); }
-        catch (e) { pressSpace(); forceClickUI(); await sleep(500); try { await video.play(); } catch (e2) { reportErr('视频 play() 被拒绝', e2, true); } }
+        catch (e) {
+            pressSpace(); forceClickUI(); await sleep(500);
+            try { await video.play(); } catch (e2) { reportErr('媒体 play() 被拒绝', e2, true); }
+        }
         await new Promise(res => {
             let last = -1, stuck = 0;
             const st = Date.now();
@@ -710,11 +1188,23 @@
                 if (!video.isConnected || video.ended) return res();
                 if (!window.__QCC_LAST_MOUSE || Date.now() - window.__QCC_LAST_MOUSE > 10000) {
                     window.__QCC_LAST_MOUSE = Date.now();
-                    try { window.focus(); document.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 300 + Math.random() * 50, clientY: 300 + Math.random() * 50 })); } catch(e){}
+                    try {
+                        window.focus();
+                        document.dispatchEvent(new MouseEvent('mousemove', {
+                            bubbles: true,
+                            clientX: 300 + Math.random() * 50,
+                            clientY: 300 + Math.random() * 50
+                        }));
+                    } catch (e) {}
                 }
                 const ct = video.currentTime || 0, d = video.duration || 0;
                 if (d > 0 && isFinite(d) && ct >= d - 0.5) return res();
-                if (Date.now() - st > V_GRACE) { if (ct > 0 && Math.abs(ct - last) < 0.05) { stuck++; if (stuck > V_STUCK) return res(); } else stuck = 0; }
+                if (Date.now() - st > V_GRACE) {
+                    if (ct > 0 && Math.abs(ct - last) < 0.05) {
+                        stuck++;
+                        if (stuck > V_STUCK) return res();
+                    } else stuck = 0;
+                }
                 last = ct; fr(); fm(); setTimeout(check, 500);
             };
             check();
@@ -744,7 +1234,8 @@
         if (!entry) {
             setStatus('⚠️ 未找到可点击条目', 'err');
             addLog('⚠️ 未找到可点击条目，终止', 'err');
-            clearResume(); isRunning = false; preparing = false; updateRunButtons(); return;
+            clearResume(); isRunning = false; preparing = false; updateRunButtons();
+            return;
         }
         const label = (entry.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 30) || '[未命名]';
         addLog(`👉 即将进入：${label}`, 'ok');
@@ -769,39 +1260,54 @@
         if (clickHighlightTimer) clearInterval(clickHighlightTimer);
         clickHighlightTimer = setInterval(() => {
             if (!currentClickingEl) return;
-            try { if (currentClickingEl.isConnected && !currentClickingEl.classList.contains('qcc-clicking')) currentClickingEl.classList.add('qcc-clicking'); } catch (e) {}
+            try {
+                if (currentClickingEl.isConnected && !currentClickingEl.classList.contains('qcc-clicking')) {
+                    currentClickingEl.classList.add('qcc-clicking');
+                }
+            } catch (e) {}
         }, 400);
     }
 
     async function doClick() {
         if (!isRunning || processingVideo) return;
+        if (authState.ok && !isAuthorized()) {
+            const ok = await ensureSessionValid();
+            if (!ok) return;
+        }
         if (!selectedEls.length) { stopClicking(); setStatus('没有可点击的元素', ''); return; }
         selectedEls = selectedEls.filter(el => el.isConnected);
         if (!selectedEls.length) { stopClicking(); setStatus('所有元素已从页面移除', ''); renderList(); return; }
-        if (maxClicks > 0 && clickedTotal >= maxClicks) { setStatus(`✅ 已达最大点击次数 ${maxClicks}`, 'ok'); addLog(`✅ 已达最大点击次数 ${maxClicks}`, 'ok'); stopClicking(); return; }
-        
+        if (maxClicks > 0 && clickedTotal >= maxClicks) {
+            setStatus(`✅ 已达最大点击次数 ${maxClicks}`, 'ok');
+            addLog(`✅ 已达最大点击次数 ${maxClicks}`, 'ok');
+            stopClicking();
+            return;
+        }
+
         const el = selectedEls[clickIndex % selectedEls.length];
         const oldKeys = snapVKeys();
         const label = getElText(el);
         try { realClick(pickClick(el) || el); highlightClick(el); } catch (e) {}
-        
+
         clickedTotal++; clickIndex++;
         clickCountMap.set(el, (clickCountMap.get(el) || 0) + 1);
         renderList();
         setStatus(`执行中… [${label}] 已点击 ${clickedTotal} 次`, 'running');
         addLog(`👆 第 ${clickedTotal} 次：${label}`, '');
         updateStats();
-        
-        if (!authorized || !autoPlayVideo) return;
-        
-        // ★ 修改2：大幅缩短等待视频出现的时间（V_WAIT 改为了 8 秒，避免空等）
+
+        if (!isAuthorized() || !autoPlayVideo) return;
+
         const video = await waitNewVideo(oldKeys, V_WAIT);
-        if (!video) { addLog('⏳ 未检测到新视频（跳过）', ''); return; }
-        
+        if (!video) { addLog('⏳ 未检测到新媒体（跳过）', ''); return; }
+
+        const isAudio = video.tagName.toLowerCase() === 'audio';
+        const mediaType = isAudio ? '音频' : '视频';
+
         processingVideo = true; updateRunButtons();
-        setStatus(`🎬 检测到新视频，正在 ${videoSpeed} 倍速静音播放…`, 'running');
-        addLog(`🎬 检测到视频，${videoSpeed}x 静音播放中…`, '');
-        try { await playVideo(video); if (isRunning) setStatus('✅ 视频播放完成', ''); }
+        setStatus(`🎬 检测到新${mediaType}，正在 ${videoSpeed} 倍速静音播放…`, 'running');
+        addLog(`🎬 检测到${mediaType}，${videoSpeed}x 静音播放中…`, '');
+        try { await playVideo(video); if (isRunning) setStatus('✅ 播放完成', ''); }
         catch (e) { reportErr('播放异常', e, false); }
         finally { processingVideo = false; updateRunButtons(); }
     }
@@ -817,12 +1323,10 @@
                 await doClick();
                 if (!isRunning) break;
                 if (isPaused) continue;
-                
-                // ★ 修改3：明确生成延迟时间，并在面板打印倒计时日志
+
                 const delayMs = randDelay();
                 const delaySec = (delayMs / 1000).toFixed(1);
                 addLog(`⏳ 等待 ${delaySec} 秒后继续...`, '');
-                
                 await waitDelay(delayMs);
             }
         } finally { loopRunning = false; }
@@ -832,14 +1336,34 @@
         if (isRunning) return;
         if (manualPicking) exitPick(false);
         await sleep(800);
-        if (isLearningActivityPage()) { addLog('✅ 学习活动页，直接开始刷课', 'ok'); }
-        else if (isChapterListPage()) { await autoEnterFirstLesson(); return; }
-        if (!selectedEls.length && !authorized) { setStatus('请先手动选择元素，或授权后自动处理', ''); addLog('⚠️ 无法开始：未授权且未选择任何元素', 'err'); return; }
+
+        if (authState.code && !isAuthorized()) {
+            await ensureSessionValid();
+        }
+        const authOk = isAuthorized();
+
+        if (isLearningActivityPage()) {
+            addLog('✅ 学习活动页，直接开始刷课', 'ok');
+        } else if (isChapterListPage()) {
+            if (authOk) {
+                await autoEnterFirstLesson();
+                return;
+            } else if (!selectedEls.length) {
+                addLog('⚠️ 未授权，跳过全自动展开；请授权或手动选择元素', 'err');
+            }
+        }
+
+        if (!selectedEls.length && !authOk) {
+            setStatus('请先手动选择元素，或授权后自动处理', '');
+            addLog('⚠️ 无法开始：未授权且未选择任何元素', 'err');
+            return;
+        }
         interruptDelay();
         try { if (worker) worker.postMessage({ cmd: 'stop' }); } catch (e) {}
         isRunning = true; isPaused = false; processingVideo = false; preparing = false;
         clickIndex = 0; clickedTotal = 0;
-        if (authorized && !selectedEls.length) {
+
+        if (authOk && !selectedEls.length) {
             preparing = true; updateRunButtons();
             addLog('▶ 开始运行 - 准备阶段', 'ok');
             setStatus('⏳ 准备中：展开目录（第 1/2 轮）…', 'running');
@@ -853,40 +1377,76 @@
             await autoPick();
             if (!isRunning) { preparing = false; updateRunButtons(); addLog('■ 用户在选择阶段停止', 'err'); return; }
             preparing = false; updateRunButtons();
-        } else if (authorized && selectedEls.length) {
+        } else if (authOk && selectedEls.length) {
             addLog(`▶ 使用已选择的 ${selectedEls.length} 个元素（跳过展开）`, 'ok');
         }
-        if (!selectedEls.length) { isRunning = false; preparing = false; updateRunButtons(); setStatus('⚠️ 未找到可点击元素', ''); addLog('⚠️ 未找到可点击元素', 'err'); return; }
+
+        if (!selectedEls.length) {
+            isRunning = false; preparing = false; updateRunButtons();
+            setStatus('⚠️ 未找到可点击元素', '');
+            addLog('⚠️ 未找到可点击元素', 'err');
+            return;
+        }
+
         runStats.start = Date.now(); runStats.vCount = 0; runStats.vSec = 0; runStats.last = 0;
         updateStats(); enableKA(); updateRunButtons();
-        setStatus('开始执行…（随机间隔 5~15 秒）', 'running');
-        addLog(`▶ 正式开始（${selectedEls.length} 个元素，${authorized && autoPlayVideo ? videoSpeed + 'x 自动播放' : '⚠ 未开启自动播放'}）`, authorized && autoPlayVideo ? 'ok' : 'err');
+        const ip = INTERVAL_PRESETS[intervalIdx] || INTERVAL_PRESETS[1];
+        setStatus(`开始执行…（随机间隔 ${ip.min}~${ip.max} 秒）`, 'running');
+        addLog(
+            `▶ 正式开始（${selectedEls.length} 个元素，间隔 ${ip.label}，${authOk && autoPlayVideo ? videoSpeed + 'x 自动播放' : '⚠ 未开启自动播放'}）`,
+            authOk && autoPlayVideo ? 'ok' : 'err'
+        );
         mainLoop();
     }
-    function pauseClicking() { if (!isRunning || isPaused) return; isPaused = true; setStatus('⏸ 已暂停', ''); addLog('⏸ 已暂停', ''); updateRunButtons(); }
-    function resumeClicking() { if (!isRunning || !isPaused) return; isPaused = false; setStatus('▶ 继续执行…', 'running'); addLog('▶ 继续', 'ok'); updateRunButtons(); }
+    function pauseClicking() {
+        if (!isRunning || isPaused) return;
+        isPaused = true;
+        setStatus('⏸ 已暂停', '');
+        addLog('⏸ 已暂停', '');
+        updateRunButtons();
+    }
+    function resumeClicking() {
+        if (!isRunning || !isPaused) return;
+        isPaused = false;
+        setStatus('▶ 继续执行…', 'running');
+        addLog('▶ 继续', 'ok');
+        updateRunButtons();
+    }
     function stopClicking() {
         if (!isRunning) { setStatus('当前未运行', ''); return; }
-        clearResume(); isRunning = false; isPaused = false; preparing = false;
+        clearResume();
+        isRunning = false; isPaused = false; preparing = false;
         interruptDelay(); disableKA();
         try { if (worker) worker.postMessage({ cmd: 'stop' }); } catch (e) {}
         clearClickHighlight();
         runStats.last = runStats.start ? (Date.now() - runStats.start) / 1000 : 0;
         updateRunButtons();
-        addLog(`■ 已停止 · 运行 ${fmtHMS(runStats.last)} · 点击 ${clickedTotal} 次 · 视频 ${runStats.vCount} 个（${fmtMS(runStats.vSec)}）`, 'err');
+        addLog(`■ 已停止 · 运行 ${fmtHMS(runStats.last)} · 点击 ${clickedTotal} 次 · 媒体 ${runStats.vCount} 个（${fmtMS(runStats.vSec)}）`, 'err');
         setStatus(selectedEls.length ? `已停止（选择列表保留 ${selectedEls.length} 个）` : '已停止', '');
         updateStats();
     }
     async function exportLogs() {
         const text = logEntries.map(e => `[${e.time}] ${e.text}`).join('\n');
         if (!text) { setStatus('暂无日志可导出', ''); return; }
-        try { await navigator.clipboard.writeText(text); setStatus(`📋 日志已复制（${logEntries.length} 条）`, 'ok'); addLog('📋 日志已复制到剪贴板', 'ok'); }
-        catch (e) { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); setStatus('📋 日志已复制', 'ok'); } catch (err) { setStatus('❌ 复制失败', ''); } document.body.removeChild(ta); }
+        try {
+            await navigator.clipboard.writeText(text);
+            setStatus(`📋 日志已复制（${logEntries.length} 条）`, 'ok');
+            addLog('📋 日志已复制到剪贴板', 'ok');
+        } catch (e) {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            try { document.execCommand('copy'); setStatus('📋 日志已复制', 'ok'); }
+            catch (err) { setStatus('❌ 复制失败', ''); }
+            document.body.removeChild(ta);
+        }
     }
 
     function showPortalTip() {
         if (document.getElementById('qcc-portal-tip')) return;
-        const tip = document.createElement('div'); tip.id = 'qcc-portal-tip';
+        const tip = document.createElement('div');
+        tip.id = 'qcc-portal-tip';
         tip.innerHTML = `
             <div class="qcc-tip-header"><span class="qcc-tip-icon">⚡</span><span class="qcc-tip-title">国开自动刷课 · 操作指引</span><button class="qcc-tip-close" id="qcc-tip-close" title="关闭">×</button></div>
             <div class="qcc-tip-body">
@@ -910,23 +1470,27 @@
 .qcc-tip-num{flex:0 0 20px;height:20px;line-height:20px;text-align:center;border-radius:50%;background:linear-gradient(180deg,#34d17a 0%,#12b76a 100%);color:#fff;font-size:11px;font-weight:700;box-shadow:0 2px 6px rgba(18,183,106,.3)}
 .qcc-tip-text{flex:1;font-size:12px;color:#3a3a3c;line-height:1.55;padding-top:1px}
 .qcc-tip-footer{margin-top:10px;padding:9px 12px;background:linear-gradient(135deg,rgba(52,209,122,.12) 0%,rgba(18,183,106,.12) 100%);border-radius:9px;font-size:11.5px;font-weight:600;color:#0e8f52;text-align:center;letter-spacing:.01em}`;
-        document.head.appendChild(s); document.body.appendChild(tip);
+        document.head.appendChild(s);
+        document.body.appendChild(tip);
         document.getElementById('qcc-tip-close').addEventListener('click', () => {
-            tip.style.transition = 'opacity .2s, transform .2s'; tip.style.opacity = '0'; tip.style.transform = 'translateX(10px) scale(.94)';
+            tip.style.transition = 'opacity .2s, transform .2s';
+            tip.style.opacity = '0';
+            tip.style.transform = 'translateX(10px) scale(.94)';
             setTimeout(() => tip.remove(), 200);
         });
     }
 
     function openDonate() {
         if (document.getElementById('qcc-donate-modal')) return;
-        const m = document.createElement('div'); m.id = 'qcc-donate-modal';
+        const m = document.createElement('div');
+        m.id = 'qcc-donate-modal';
         m.innerHTML = `
             <div class="qcc-donate-card">
                 <div class="qcc-donate-emoji">❤️</div>
                 <div class="qcc-donate-title">感谢您的支持</div>
-                <div class="qcc-donate-desc">如果这个脚本帮到了您，<br>欢迎随意打赏一杯咖啡～</div>
+                <a class="qcc-buy-btn" href="${BUY_URL}" target="_blank" rel="noopener noreferrer">🛒 立即购买</a>
                 <div class="qcc-donate-links"><div class="qcc-donate-qq">QQ：3365137745</div><div class="qcc-donate-qq">群号：1124065231</div></div>
-                <div class="qcc-donate-note">授权后可解锁「自动播放视频」和「全自动展开」</div>
+                <div class="qcc-donate-note">授权后可解锁「自动播放媒体」和「全自动展开」</div>
                 <div class="qcc-trial-card"><div class="qcc-trial-head"><span class="qcc-trial-label">🎁 半天试用卡</span><button class="qcc-trial-copy" id="qcc-trial-copy">复制</button></div><div class="qcc-trial-code">${TRIAL}</div></div>
                 <div class="qcc-donate-auth" id="qcc-donate-auth">
                     <div class="qcc-donate-auth-title">🔐 卡密验证</div>
@@ -936,26 +1500,75 @@
                 <button class="qcc-donate-close" id="qcc-donate-close">关闭</button>
             </div>`;
         document.body.appendChild(m);
-        const inp = document.getElementById('qcc-donate-auth-input'); const btn = document.getElementById('qcc-donate-auth-btn'); const msg = document.getElementById('qcc-donate-auth-msg'); const wrap = document.getElementById('qcc-donate-auth');
+
+        const inp = document.getElementById('qcc-donate-auth-input');
+        const btn = document.getElementById('qcc-donate-auth-btn');
+        const msg = document.getElementById('qcc-donate-auth-msg');
+        const wrap = document.getElementById('qcc-donate-auth');
+
         document.getElementById('qcc-trial-copy').addEventListener('click', async () => {
-            const b = document.getElementById('qcc-trial-copy'); let ok = false;
+            const b = document.getElementById('qcc-trial-copy');
+            let ok = false;
             try { await navigator.clipboard.writeText(TRIAL); ok = true; }
-            catch (e) { const ta = document.createElement('textarea'); ta.value = TRIAL; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); ok = true; } catch (err) {} document.body.removeChild(ta); }
-            if (ok) { b.textContent = '已复制'; b.classList.add('copied'); if (inp && !inp.disabled) inp.value = TRIAL; setTimeout(() => { b.textContent = '复制'; b.classList.remove('copied'); }, 1500); }
+            catch (e) {
+                const ta = document.createElement('textarea');
+                ta.value = TRIAL;
+                document.body.appendChild(ta);
+                ta.select();
+                try { document.execCommand('copy'); ok = true; } catch (err) {}
+                document.body.removeChild(ta);
+            }
+            if (ok) {
+                b.textContent = '已复制'; b.classList.add('copied');
+                if (inp && !inp.disabled) inp.value = TRIAL;
+                setTimeout(() => { b.textContent = '复制'; b.classList.remove('copied'); }, 1500);
+            }
         });
+
         let esc = null;
-        const close = () => { try { m.remove(); } catch (e) {} if (esc) document.removeEventListener('keydown', esc); };
+        const close = () => {
+            try { m.remove(); } catch (e) {}
+            if (esc) document.removeEventListener('keydown', esc);
+        };
         const sync = () => {
-            if (authorized) { wrap.classList.add('is-ok'); inp.value = authCode; inp.disabled = true; btn.disabled = true; btn.textContent = '已授权'; msg.textContent = '✅ 功能已解锁'; msg.className = 'qcc-auth-msg ok'; }
-            else { wrap.classList.remove('is-ok'); inp.disabled = false; btn.disabled = false; btn.textContent = '确认'; msg.textContent = authCode ? '⚠️ 上次验证未通过，请重新验证' : '输入卡密后点击「确认」解锁功能'; msg.className = 'qcc-auth-msg'; if (authCode) inp.value = authCode; }
+            if (authState.ok && isAuthorized()) {
+                wrap.classList.add('is-ok');
+                inp.value = authState.code;
+                inp.disabled = true;
+                btn.disabled = true;
+                btn.textContent = '已授权';
+                msg.textContent = '✅ 功能已解锁';
+                msg.className = 'qcc-auth-msg ok';
+            } else {
+                wrap.classList.remove('is-ok');
+                inp.disabled = false;
+                btn.disabled = false;
+                btn.textContent = '确认';
+                msg.textContent = authState.code ? '⚠️ 上次验证未通过，请重新验证' : '输入卡密后点击「确认」解锁功能';
+                msg.className = 'qcc-auth-msg';
+                if (authState.code) inp.value = authState.code;
+            }
         };
         const tryAuth = async () => {
             btn.disabled = true; btn.textContent = '验证中…';
             const r = await doVerify(inp.value);
             btn.disabled = false;
-            if (r.ok) { sync(); setStatus(r.msg, ''); addLog('🔐 卡密验证成功', 'ok'); setTimeout(close, 1200); }
-            else { msg.textContent = r.msg; msg.className = 'qcc-auth-msg err'; setStatus(r.msg.replace(/[✅❌⚠️]\s*/g, ''), ''); addLog('🔐 ' + r.msg.replace(/[✅❌⚠️]\s*/g, ''), 'err'); wrap.classList.remove('qcc-shake'); void wrap.offsetWidth; wrap.classList.add('qcc-shake'); try { inp.focus(); inp.select(); } catch (e) {} btn.textContent = '确认'; }
+            if (r.ok) {
+                sync();
+                setStatus(r.msg, '');
+                addLog('🔐 卡密验证成功', 'ok');
+                setTimeout(close, 1200);
+            } else {
+                msg.textContent = r.msg;
+                msg.className = 'qcc-auth-msg err';
+                setStatus(r.msg.replace(/[✅❌⚠️]\s*/g, ''), '');
+                addLog('🔐 ' + r.msg.replace(/[✅❌⚠️]\s*/g, ''), 'err');
+                wrap.classList.remove('qcc-shake'); void wrap.offsetWidth; wrap.classList.add('qcc-shake');
+                try { inp.focus(); inp.select(); } catch (e) {}
+                btn.textContent = '确认';
+            }
         };
+
         btn.addEventListener('click', tryAuth);
         inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); tryAuth(); } });
         m.addEventListener('click', e => { if (e.target === m) close(); });
@@ -963,16 +1576,691 @@
         esc = e => { if (e.key === 'Escape') close(); };
         document.addEventListener('keydown', esc);
         sync();
-        if (!authorized) setTimeout(() => { try { inp.focus(); } catch (e) {} }, 120);
+        if (!(authState.ok && isAuthorized())) setTimeout(() => { try { inp.focus(); } catch (e) {} }, 120);
     }
 
+    /* ===== 🍎 自动发新帖+回复 模块 ===== */
+    const REPLY_CONTENT = '认真学习了，感谢分享，内容很有帮助！';
+    const NEW_POST_TITLE_BASE = '学习心得分享';
+    const NEW_POST_CONTENT_BASE = '认真学习使我知识充沛，学问增加。';
+    const RANDOM_WORDS = ['努力', '奋斗', '勤奋'];
+
+    const KEY_HISTORY = 'gkbk_reply_history';
+    const KEY_CURRENT = 'gkbk_current_task';
+    const KEY_IS_CHILD = 'gkbk_is_child_window';
+    const KEY_NEW_POST_ENABLED = 'gkbk_new_post_enabled';
+
+    function getRandomWord() {
+        return RANDOM_WORDS[Math.floor(Math.random() * RANDOM_WORDS.length)];
+    }
+    function getNewPostTitle() {
+        return NEW_POST_TITLE_BASE + ' ' + getRandomWord();
+    }
+    function getNewPostContent() {
+        return NEW_POST_CONTENT_BASE + ' ' + getRandomWord() + '！';
+    }
+
+    function getHistory() { return _GM_getValue(KEY_HISTORY, {}); }
+    function isDone(k) { return !!getHistory()[k]; }
+    function markDone(k) {
+        var h = getHistory();
+        h[k] = Date.now();
+        _GM_setValue(KEY_HISTORY, h);
+    }
+    function clearHistory() { _GM_setValue(KEY_HISTORY, {}); }
+
+    function isNewPostEnabled() { return _GM_getValue(KEY_NEW_POST_ENABLED, false) === true; }
+    function setNewPostEnabled(v) { _GM_setValue(KEY_NEW_POST_ENABLED, v === true); }
+
+    function gkbkFindVisibleEditor() {
+        var list = document.querySelectorAll('[contenteditable="true"]');
+        for (var i = 0; i < list.length; i++) {
+            var rect = list[i].getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) return list[i];
+        }
+        return null;
+    }
+
+    function gkbkSimulateClick(el) {
+        if (!el) return;
+        ['mousedown', 'mouseup', 'click'].forEach(function(type) {
+            try {
+                var evt = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+                el.dispatchEvent(evt);
+            } catch (e) {
+                var ev = document.createEvent('MouseEvents');
+                ev.initEvent(type, true, true);
+                el.dispatchEvent(ev);
+            }
+        });
+    }
+
+    function gkbkSmartClick(el) {
+        if (!el) return false;
+        if (!W.angular) { gkbkSimulateClick(el); return false; }
+        try {
+            var scope = W.angular.element(el).scope();
+            if (!scope) { gkbkSimulateClick(el); return false; }
+            if (typeof scope.openActivity === 'function' && scope.activity) {
+                scope.$apply(function() { scope.openActivity(scope.activity, true, 'syllabus'); });
+                return true;
+            }
+            var ngClick = el.getAttribute('ng-click');
+            if (ngClick) {
+                scope.$apply(function() { scope.$eval(ngClick); });
+                return true;
+            }
+        } catch (e) { console.error('[助手] Angular 失败:', e); }
+        gkbkSimulateClick(el);
+        return false;
+    }
+
+    function gkbkGetTopicDetailUrl() {
+        var firstTopic = document.querySelector('.forum-topic-item');
+        if (!firstTopic) return null;
+        var link = firstTopic.querySelector('a.title, .topic-title a, a[ng-click]');
+        if (link && link.href) return link.href;
+        var clickable = firstTopic.querySelector('.clickable-area') || firstTopic;
+        if (W.angular) {
+            try {
+                var scope = W.angular.element(clickable).scope();
+                if (scope && scope.topic && scope.topic.id) {
+                    var m = location.href.match(/\/course\/(\d+)/);
+                    if (m) return 'https://lms.ouchn.cn/course/' + m[1] + '/topic/' + scope.topic.id;
+                }
+            } catch (e) {}
+        }
+        return null;
+    }
+
+    function gkbkGetCatalogUrl() {
+        var m = location.href.match(/\/course\/(\d+)/);
+        if (!m) return null;
+        return 'https://lms.ouchn.cn/course/' + m[1] + '/ng#/forum-activity';
+    }
+
+    function createDiscussionUI() {
+        if (document.getElementById('gkbk-ui')) {
+            document.getElementById('gkbk-ui').style.display = 'block';
+            return;
+        }
+
+        var ui = document.createElement('div');
+        ui.id = 'gkbk-ui';
+        ui.innerHTML = `
+            <style>
+                #gkbk-ui {
+                    position: fixed;
+                    bottom: 24px;
+                    right: 24px;
+                    width: 300px;
+                    z-index: 2147483647;
+                    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", "PingFang SC", "Microsoft YaHei", sans-serif;
+                    background: rgba(255, 255, 255, 0.82);
+                    backdrop-filter: saturate(180%) blur(20px);
+                    -webkit-backdrop-filter: saturate(180%) blur(20px);
+                    border-radius: 18px;
+                    box-shadow:
+                        0 0 0 0.5px rgba(0, 0, 0, 0.06),
+                        0 12px 40px rgba(0, 0, 0, 0.12),
+                        0 4px 12px rgba(0, 0, 0, 0.06);
+                    overflow: hidden;
+                    user-select: none;
+                }
+                #gkbk-ui * { box-sizing: border-box; -webkit-font-smoothing: antialiased; }
+                #gkbk-ui .gkbk-header {
+                    padding: 16px 20px 12px;
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
+                }
+                #gkbk-ui .gkbk-icon {
+                    width: 28px; height: 28px; border-radius: 8px;
+                    background: linear-gradient(135deg, #007AFF 0%, #34C759 100%);
+                    display: flex; align-items: center; justify-content: center;
+                    font-size: 14px;
+                    box-shadow: 0 2px 8px rgba(0, 122, 255, 0.3);
+                }
+                #gkbk-ui .gkbk-title {
+                    font-size: 15px; font-weight: 600; color: #1c1c1e;
+                    letter-spacing: -0.2px;
+                }
+                #gkbk-ui .gkbk-divider {
+                    height: 0.5px; background: rgba(60, 60, 67, 0.12);
+                    margin: 0 20px;
+                }
+                #gkbk-ui .gkbk-body { padding: 14px 20px 16px; }
+                #gkbk-ui .gkbk-switch-row {
+                    display: flex; align-items: center; justify-content: space-between;
+                    padding: 8px 0 16px;
+                }
+                #gkbk-ui .gkbk-switch-label {
+                    font-size: 14px; color: #1c1c1e; font-weight: 500;
+                }
+                #gkbk-ui .gkbk-switch-label .gkbk-sub {
+                    display: block; font-size: 11px; color: #8e8e93;
+                    font-weight: 400; margin-top: 2px;
+                }
+                #gkbk-ui .gkbk-switch {
+                    position: relative; display: inline-block;
+                    width: 51px; height: 31px; flex-shrink: 0;
+                }
+                #gkbk-ui .gkbk-switch input { opacity: 0; width: 0; height: 0; }
+                #gkbk-ui .gkbk-slider {
+                    position: absolute; cursor: pointer;
+                    top: 0; left: 0; right: 0; bottom: 0;
+                    background-color: #e9e9ea;
+                    transition: background-color 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+                    border-radius: 31px;
+                }
+                #gkbk-ui .gkbk-slider:before {
+                    position: absolute; content: "";
+                    height: 27px; width: 27px;
+                    left: 2px; bottom: 2px;
+                    background-color: #ffffff;
+                    transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+                    border-radius: 50%;
+                    box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.04), 0 3px 8px rgba(0, 0, 0, 0.15), 0 1px 1px rgba(0, 0, 0, 0.16);
+                }
+                #gkbk-ui .gkbk-switch input:checked + .gkbk-slider {
+                    background-color: #34C759;
+                }
+                #gkbk-ui .gkbk-switch input:checked + .gkbk-slider:before {
+                    transform: translateX(20px);
+                }
+                #gkbk-ui .gkbk-btn-row { display: flex; gap: 10px; }
+                #gkbk-ui .gkbk-btn {
+                    flex: 1; padding: 12px 16px; border: none; border-radius: 12px;
+                    font-size: 14px; font-weight: 600; font-family: inherit;
+                    cursor: pointer; transition: all 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+                    letter-spacing: -0.1px;
+                    display: flex; align-items: center; justify-content: center; gap: 4px;
+                }
+                #gkbk-ui .gkbk-btn:active { transform: scale(0.97); }
+                #gkbk-ui .gkbk-btn-primary {
+                    background: linear-gradient(180deg, #0a84ff 0%, #007AFF 100%);
+                    color: #ffffff;
+                    box-shadow: 0 2px 8px rgba(0, 122, 255, 0.32);
+                }
+                #gkbk-ui .gkbk-btn-primary:hover {
+                    background: linear-gradient(180deg, #1a8fff 0%, #0a84ff 100%);
+                }
+                #gkbk-ui .gkbk-btn-default {
+                    background: rgba(120, 120, 128, 0.12);
+                    color: #007AFF;
+                }
+                #gkbk-ui .gkbk-btn-default:hover {
+                    background: rgba(120, 120, 128, 0.18);
+                }
+                #gkbk-ui .gkbk-status {
+                    margin-top: 12px; padding: 10px 12px;
+                    background: rgba(120, 120, 128, 0.08);
+                    border-radius: 10px;
+                    font-size: 12px; color: #3c3c43;
+                    line-height: 1.5; text-align: center;
+                    min-height: 34px;
+                    display: flex; align-items: center; justify-content: center;
+                }
+                #gkbk-reply-toast {
+                    position: fixed; top: 24px; right: 24px;
+                    padding: 12px 20px; border-radius: 12px;
+                    z-index: 2147483647;
+                    font-size: 14px; font-weight: 500; color: #ffffff;
+                    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+                    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+                    transition: opacity 0.3s cubic-bezier(0.4, 0, 0.2, 1), transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+                    backdrop-filter: saturate(180%) blur(20px);
+                    -webkit-backdrop-filter: saturate(180%) blur(20px);
+                    opacity: 0;
+                    transform: translateX(20px);
+                    pointer-events: none;
+                }
+                #gkbk-reply-toast.show {
+                    opacity: 1;
+                    transform: translateX(0);
+                }
+            </style>
+
+            <div class="gkbk-header">
+                <div class="gkbk-icon">🍎</div>
+                <div class="gkbk-title">自动发新帖+回复</div>
+                <button id="gkbk-close-btn" title="收起" style="margin-left:auto;width:24px;height:24px;border:0;border-radius:50%;background:rgba(120,120,128,0.14);color:#3c3c43;cursor:pointer;font-size:14px;line-height:1;display:flex;align-items:center;justify-content:center;">×</button>
+            </div>
+            <div class="gkbk-divider"></div>
+            <div class="gkbk-body">
+                <div class="gkbk-switch-row">
+                    <div class="gkbk-switch-label">
+                        发新帖
+                        <span class="gkbk-sub">开启后回复完会发新帖</span>
+                    </div>
+                    <label class="gkbk-switch">
+                        <input type="checkbox" id="gkbk-newpost-switch">
+                        <span class="gkbk-slider"></span>
+                    </label>
+                </div>
+                <div class="gkbk-btn-row">
+                    <button class="gkbk-btn gkbk-btn-primary" id="gkbk-start-btn">
+                        <span>▶</span> 开始
+                    </button>
+                    <button class="gkbk-btn gkbk-btn-default" id="gkbk-back-btn">
+                        <span>⌂</span> 返回
+                    </button>
+                </div>
+                <div class="gkbk-status" id="gkbk-status">就绪</div>
+            </div>
+        `;
+
+        document.body.appendChild(ui);
+
+        document.getElementById('gkbk-start-btn').onclick = startNextDiscussion;
+        document.getElementById('gkbk-back-btn').onclick = function() {
+            var url = gkbkGetCatalogUrl();
+            if (url) location.href = url;
+        };
+        document.getElementById('gkbk-close-btn').onclick = function() {
+            ui.style.display = 'none';
+        };
+
+        var switchEl = document.getElementById('gkbk-newpost-switch');
+        switchEl.checked = isNewPostEnabled();
+        switchEl.onchange = function() {
+            setNewPostEnabled(this.checked);
+            gkbkShowToast(this.checked ? '✍️ 已启用发新帖' : '🚫 已关闭发新帖', this.checked ? '#34C759' : '#8e8e93');
+        };
+    }
+
+    function toggleDiscussionUI() {
+        var existing = document.getElementById('gkbk-ui');
+        if (existing) {
+            if (existing.style.display === 'none') existing.style.display = 'block';
+            else existing.style.display = 'none';
+            return;
+        }
+        createDiscussionUI();
+    }
+
+    function gkbkUpdateStatus(html) {
+        var el = document.getElementById('gkbk-status');
+        if (el) el.innerHTML = html;
+    }
+
+    function gkbkShowToast(msg, color, duration) {
+        var el = document.getElementById('gkbk-reply-toast');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'gkbk-reply-toast';
+            document.body.appendChild(el);
+        }
+        el.style.background = color || 'rgba(0, 122, 255, 0.95)';
+        el.textContent = msg;
+        el.classList.add('show');
+        clearTimeout(el.__timer);
+        el.__timer = setTimeout(function() {
+            el.classList.remove('show');
+        }, duration || 2500);
+    }
+
+    function gkbkFillSimditor(editor, content) {
+        try {
+            if (!editor) return false;
+            var rect = editor.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0) return false;
+            editor.focus();
+            var sel = window.getSelection();
+            var range = document.createRange();
+            range.selectNodeContents(editor);
+            sel.removeAllRanges();
+            sel.addRange(range);
+            document.execCommand('delete', false, null);
+
+            range = document.createRange();
+            range.selectNodeContents(editor);
+            sel.removeAllRanges();
+            sel.addRange(range);
+            var ok = document.execCommand('insertText', false, content);
+            if (!ok || editor.textContent.trim().indexOf(content.slice(0, 10)) === -1) {
+                editor.innerHTML = '<p>' + content + '</p>';
+            }
+            editor.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true }));
+            editor.dispatchEvent(new Event('change', { bubbles: true }));
+            editor.dispatchEvent(new Event('blur', { bubbles: true }));
+            return editor.textContent.trim().indexOf(content.slice(0, 10)) > -1;
+        } catch (e) {
+            console.error('[助手] fillSimditor:', e);
+            return false;
+        }
+    }
+
+    function gkbkReplyOnDetail(callback) {
+        var editor = gkbkFindVisibleEditor();
+        if (!editor) {
+            var input = document.querySelector('input[placeholder="和大家一起讨论吧~"]');
+            if (!input) { if (callback) callback(false); return; }
+            input.click();
+            input.focus();
+            setTimeout(function() {
+                var e2 = gkbkFindVisibleEditor();
+                if (e2) gkbkDoFillAndSubmit(e2, callback);
+                else if (callback) callback(false);
+            }, 1500);
+        } else {
+            gkbkDoFillAndSubmit(editor, callback);
+        }
+    }
+
+    function gkbkDoFillAndSubmit(editor, callback) {
+        if (!gkbkFillSimditor(editor, REPLY_CONTENT)) {
+            if (callback) callback(false);
+            return;
+        }
+        setTimeout(function() {
+            var btn = Array.from(document.querySelectorAll('button'))
+                .find(function(b) { return b.textContent.trim() === '发表回帖' && b.offsetParent !== null; });
+            if (btn) {
+                btn.click();
+                if (callback) setTimeout(function() { callback(true); }, 1500);
+            } else {
+                if (callback) callback(false);
+            }
+        }, 1000);
+    }
+
+    function gkbkCloseNewPostModal() {
+        var closeBtn = document.querySelector('.reveal-modal .close, [class*="popup"] .close');
+        if (closeBtn) gkbkSimulateClick(closeBtn);
+    }
+
+    function gkbkPublishNewPost(callback) {
+        console.log('[助手] 开始发新帖');
+
+        var newPostBtn = Array.from(document.querySelectorAll('button'))
+            .find(function(b) {
+                return b.textContent.indexOf('发表帖子') > -1 && b.offsetParent !== null;
+            });
+
+        if (!newPostBtn) {
+            console.warn('[助手] 找不到"发表帖子"按钮');
+            if (callback) callback(false);
+            return;
+        }
+
+        var newTitle = getNewPostTitle();
+        var newContent = getNewPostContent();
+        console.log('[助手] 标题: ' + newTitle);
+        console.log('[助手] 内容: ' + newContent);
+
+        gkbkSimulateClick(newPostBtn);
+
+        setTimeout(function() {
+            var titleInput = document.querySelector('input[name="title"][ng-model="topic.title"]');
+
+            if (!titleInput) {
+                console.warn('[助手] 找不到发帖标题输入框');
+                gkbkCloseNewPostModal();
+                if (callback) callback(false);
+                return;
+            }
+
+            try {
+                if (W.angular) {
+                    var ngEl = W.angular.element(titleInput);
+                    var scope = ngEl.scope();
+                    if (scope && scope.topic) {
+                        if (scope.$$phase) {
+                            scope.topic.title = newTitle;
+                        } else {
+                            scope.$apply(function() {
+                                scope.topic.title = newTitle;
+                            });
+                        }
+                    }
+                }
+            } catch (e) {}
+
+            titleInput.focus();
+            titleInput.value = newTitle;
+            titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+            titleInput.dispatchEvent(new Event('change', { bubbles: true }));
+
+            setTimeout(function() {
+                if (!titleInput.value || titleInput.value !== newTitle) {
+                    titleInput.value = newTitle;
+                    if (W.angular) {
+                        try {
+                            var s = W.angular.element(titleInput).scope();
+                            if (s && s.topic && !s.$$phase) {
+                                s.$apply(function() { s.topic.title = newTitle; });
+                            } else if (s && s.topic) {
+                                s.topic.title = newTitle;
+                            }
+                        } catch (e) {}
+                    }
+                }
+
+                setTimeout(function() {
+                    var editor = gkbkFindVisibleEditor();
+                    if (!editor) {
+                        gkbkCloseNewPostModal();
+                        if (callback) callback(false);
+                        return;
+                    }
+
+                    if (!gkbkFillSimditor(editor, newContent)) {
+                        gkbkCloseNewPostModal();
+                        if (callback) callback(false);
+                        return;
+                    }
+
+                    setTimeout(function() {
+                        var saveBtn = Array.from(document.querySelectorAll('button'))
+                            .find(function(b) {
+                                return b.textContent.trim() === '保存' &&
+                                       b.getAttribute('ng-click') === 'save()' &&
+                                       b.offsetParent !== null;
+                            });
+
+                        if (saveBtn) {
+                            saveBtn.click();
+                            if (callback) setTimeout(function() { callback(true); }, 2500);
+                        } else {
+                            if (callback) callback(false);
+                        }
+                    }, 1000);
+                }, 2000);
+            }, 300);
+        }, 2000);
+    }
+
+    function startNextDiscussion() {
+        if (!document.querySelector('.learning-activity')) {
+            gkbkShowToast('请在课程目录页使用', '#ff9500');
+            return;
+        }
+
+        var all = [];
+        document.querySelectorAll('.learning-activity').forEach(function(act) {
+            var text = act.textContent || '';
+            if (text.indexOf('讨论') === -1) return;
+            var clickable = act.querySelector('.clickable-area');
+            if (!clickable) clickable = act.querySelector('[ng-click]') || act;
+            var titleEl = act.querySelector('.activity-title, .title');
+            var title = titleEl ? titleEl.textContent.trim() : text.trim().slice(0, 50);
+            all.push({ title: title, clickable: clickable });
+        });
+
+        if (!all.length) { gkbkShowToast('没有找到讨论活动', '#ff9500'); return; }
+
+        var target = null;
+        for (var i = 0; i < all.length; i++) {
+            var key = all[i].title.replace(/\s+/g, '');
+            if (!isDone(key)) { target = all[i]; break; }
+        }
+
+        if (!target) {
+            gkbkShowToast('✅ 全部完成', '#34C759');
+            gkbkUpdateStatus('✅ 所有讨论活动已完成');
+            return;
+        }
+
+        gkbkUpdateStatus('正在进入：' + target.title.slice(0, 20) + '...');
+        gkbkShowToast('🚀 进入：' + target.title.slice(0, 15), 'rgba(0, 122, 255, 0.95)');
+
+        _GM_setValue(KEY_CURRENT, target.title.replace(/\s+/g, ''));
+        gkbkSmartClick(target.clickable);
+    }
+
+    function gkbkFinishAndGoBack() {
+        if (!isNewPostEnabled()) {
+            gkbkShowToast('✅ 回帖完成！返回目录', '#34C759', 2000);
+            setTimeout(function() {
+                var url = gkbkGetCatalogUrl();
+                if (url) location.href = url;
+            }, 2000);
+            return;
+        }
+
+        gkbkUpdateStatus('正在发新帖...');
+        gkbkShowToast('✍️ 发新帖...', 'rgba(0, 122, 255, 0.95)', 2000);
+
+        gkbkPublishNewPost(function(ok) {
+            if (ok) {
+                gkbkShowToast('✅ 发帖成功！返回目录', '#34C759', 2000);
+            } else {
+                gkbkShowToast('⚠️ 发帖失败，直接返回', '#ff9500', 2000);
+            }
+            setTimeout(function() {
+                var url = gkbkGetCatalogUrl();
+                if (url) location.href = url;
+            }, 2000);
+        });
+    }
+
+    function handleTopicListPage() {
+        var task = _GM_getValue(KEY_CURRENT, '');
+        if (!task) return;
+        if (location.href.indexOf('/learning-activity/full-screen') === -1) return;
+
+        gkbkUpdateStatus('正在找帖子...');
+        gkbkShowToast('📄 找帖子...', 'rgba(0, 122, 255, 0.95)');
+
+        var tries = 0;
+        var timer = setInterval(function() {
+            tries++;
+            var firstTopic = document.querySelector('.forum-topic-item');
+            if (firstTopic) {
+                clearInterval(timer);
+
+                var detailUrl = gkbkGetTopicDetailUrl();
+                if (!detailUrl) {
+                    markDone(task);
+                    _GM_setValue(KEY_CURRENT, '');
+                    gkbkFinishAndGoBack();
+                    return;
+                }
+
+                _GM_setValue(KEY_IS_CHILD, true);
+                var childWin = W.open(detailUrl, 'gkbk_child_' + Date.now(),
+                    'width=1200,height=800,resizable=yes,scrollbars=yes');
+
+                if (!childWin) {
+                    gkbkShowToast('⚠️ 弹窗被拦截，请允许', '#ff9500', 5000);
+                    _GM_setValue(KEY_IS_CHILD, false);
+                    return;
+                }
+
+                var checkInterval = setInterval(function() {
+                    var isChild = _GM_getValue(KEY_IS_CHILD, false);
+                    var currentTask = _GM_getValue(KEY_CURRENT, '');
+                    if (!isChild && !currentTask) {
+                        clearInterval(checkInterval);
+                        gkbkFinishAndGoBack();
+                    }
+                }, 1500);
+
+                setTimeout(function() {
+                    clearInterval(checkInterval);
+                    _GM_setValue(KEY_IS_CHILD, false);
+                    _GM_setValue(KEY_CURRENT, '');
+                }, 90000);
+
+            } else if (tries > 40) {
+                clearInterval(timer);
+                _GM_setValue(KEY_CURRENT, '');
+            }
+        }, 500);
+    }
+
+    function handleDetailPage() {
+        var task = _GM_getValue(KEY_CURRENT, '');
+        var isChild = _GM_getValue(KEY_IS_CHILD, false);
+        if (!isChild) return;
+        if (location.href.indexOf('/topic/') === -1) return;
+
+        var tries = 0;
+        var timer = setInterval(function() {
+            tries++;
+            var editor = gkbkFindVisibleEditor();
+            var input = document.querySelector('input[placeholder="和大家一起讨论吧~"]');
+            if (editor || input) {
+                clearInterval(timer);
+                setTimeout(function() {
+                    gkbkReplyOnDetail(function(ok) {
+                        if (ok) {
+                            markDone(task);
+                            _GM_setValue(KEY_CURRENT, '');
+                            _GM_setValue(KEY_IS_CHILD, false);
+                            gkbkShowToast('✅ 回帖完成！关闭窗口', '#34C759', 2000);
+                            setTimeout(function() {
+                                try { W.close(); } catch (e) {}
+                                setTimeout(function() {
+                                    if (!document.hidden) {
+                                        var url = gkbkGetCatalogUrl();
+                                        if (url) location.href = url;
+                                    }
+                                }, 1500);
+                            }, 1500);
+                        } else {
+                            _GM_setValue(KEY_CURRENT, '');
+                            _GM_setValue(KEY_IS_CHILD, false);
+                            setTimeout(function() { try { W.close(); } catch (e) {} }, 2000);
+                        }
+                    });
+                }, 2000);
+            } else if (tries > 60) {
+                clearInterval(timer);
+                _GM_setValue(KEY_CURRENT, '');
+                _GM_setValue(KEY_IS_CHILD, false);
+            }
+        }, 500);
+    }
+
+    function initDiscussionWatcher() {
+        setTimeout(function() {
+            var task = _GM_getValue(KEY_CURRENT, '');
+            var url = location.href;
+            if (url.indexOf('/learning-activity/full-screen') > -1) {
+                if (task) handleTopicListPage();
+            } else if (url.indexOf('/topic/') > -1) {
+                handleDetailPage();
+            }
+        }, 2500);
+    }
+
+    /* ===== 主面板 ===== */
     function buildPanel() {
-        if (document.getElementById('quick-custom-clicker')) return;
+        const old = document.getElementById('quick-custom-clicker');
+        if (old) {
+            old.style.display = 'block';
+            return;
+        }
+
         loadCfg(); loadTheme();
-        panel = document.createElement('div'); panel.id = 'quick-custom-clicker';
+        panel = document.createElement('div');
+        panel.id = 'quick-custom-clicker';
+        panel.style.display = 'block';
         panel.innerHTML = `
             <div class="qcc-header" id="qcc-drag">
-                <div class="qcc-header-left"><span class="qcc-logo">⚡</span><span class="qcc-title-text qcc-title-full">国开刷点击次数和时长</span><span class="qcc-title-text qcc-title-short">国开学习</span><span class="qcc-badge">v5.5.0</span></div>
+                <div class="qcc-header-left"><span class="qcc-logo">⚡</span><span class="qcc-title-text qcc-title-full">国开刷点击次数和时长</span><span class="qcc-title-text qcc-title-short">国开学习</span><span class="qcc-badge">v5.6.2</span></div>
                 <div class="qcc-header-right"><button class="qcc-icon-btn" id="qcc-min">−</button><button class="qcc-icon-btn" id="qcc-close">×</button></div>
             </div>
             <div class="qcc-body" id="qcc-body">
@@ -988,21 +2276,24 @@
                         <div class="qcc-double-item"><label id="qcc-auto-video-label">自动播放 🔒</label><label class="qcc-switch"><input type="checkbox" id="qcc-auto-video"><span class="qcc-switch-slider"></span></label></div>
                     </div>
                     <div class="qcc-field qcc-field-block" id="qcc-speed-block">
-                        <div class="qcc-field-head"><label>视频倍速</label><span class="qcc-speed-value" id="qcc-speed-value">2x</span></div>
-                        <div class="qcc-speed-btns" id="qcc-speed-btns"><button class="qcc-speed-btn active" data-speed="2">2x</button><button class="qcc-speed-btn" data-speed="4">4x</button><button class="qcc-speed-btn" data-speed="6">6x</button><button class="qcc-speed-btn" data-speed="8">8x</button><button class="qcc-speed-btn" data-speed="10">10x</button></div>
+                        <div class="qcc-field-head"><label>视频倍速</label><span class="qcc-speed-value" id="qcc-speed-value">1x</span></div>
+                        <div class="qcc-speed-btns" id="qcc-speed-btns"><button class="qcc-speed-btn active" data-speed="1">1x</button><button class="qcc-speed-btn" data-speed="2">2x</button><button class="qcc-speed-btn" data-speed="4">4x</button><button class="qcc-speed-btn" data-speed="6">6x</button><button class="qcc-speed-btn" data-speed="8">8x</button></div>
                     </div>
                 </div>
                 <div class="qcc-section">
                     <div class="qcc-section-title" id="qcc-execute-title">▶️ 执行</div>
                     <div class="qcc-btn-group"><button id="qcc-start" class="qcc-btn qcc-btn-success"><span class="qcc-btn-icon">▶</span> 开始</button><button id="qcc-pause" class="qcc-btn qcc-btn-ghost" disabled><span class="qcc-btn-icon">⏸</span> 暂停</button><button id="qcc-stop" class="qcc-btn qcc-btn-danger"><span class="qcc-btn-icon">■</span> 停止</button></div>
-                    <div class="qcc-field qcc-field-row qcc-field-compact qcc-row-with-btn"><label>模拟手动</label><span class="qcc-interval-value">2~12s 随机学习</span><button id="qcc-auto-pick" class="qcc-inline-btn"><span class="qcc-btn-icon">👆</span> 手动选择</button></div>
-                    <div class="qcc-btn-group qcc-btn-group-sm"><button id="qcc-donate" class="qcc-btn qcc-btn-donate qcc-btn-sm"><span class="qcc-btn-icon">❤️</span> 捐赠 / 授权</button></div>
+                    <div class="qcc-field qcc-field-row qcc-field-compact qcc-row-with-btn"><label>模拟手动</label><span class="qcc-interval-value" id="qcc-interval-value" title="点击切换随机间隔">快速 1~3s</span><button id="qcc-auto-pick" class="qcc-inline-btn"><span class="qcc-btn-icon">👆</span> 手动选择</button></div>
+                    <div class="qcc-btn-group qcc-btn-group-sm">
+                        <button id="qcc-donate" class="qcc-btn qcc-btn-donate qcc-btn-sm"><span class="qcc-btn-icon">❤️</span> 捐赠 / 授权</button>
+                        <button id="qcc-discuss" class="qcc-btn qcc-btn-success qcc-btn-sm" style="background:linear-gradient(180deg,#5b78ff 0%,#4f6ef7 100%);color:#fff;box-shadow:0 4px 14px rgba(79,110,247,.3)"><span class="qcc-btn-icon">🍎</span> 自动回帖</button>
+                    </div>
                 </div>
                 <div class="qcc-status" id="qcc-status"><span class="qcc-status-dot"></span><span id="qcc-status-text">等待操作</span></div>
                 <div class="qcc-log-box">
                     <div class="qcc-picked-bar"><span>已选择学习的目标的数量</span><span class="qcc-list-count" id="qcc-list-count">0个</span></div>
                     <div class="qcc-log-header"><span>📊 运行统计 · 日志</span><span class="qcc-log-actions"><button class="qcc-log-reset" id="qcc-log-export">导出</button><button class="qcc-log-reset" id="qcc-log-reset">重置</button></span></div>
-                    <div class="qcc-stat-compact"><span>运行 <b id="qcc-stat-runtime">00:00:00</b></span><span>视频 <b id="qcc-stat-video">0分钟</b> (<b id="qcc-stat-videos">0个</b>)</span><span>点击 <b id="qcc-stat-clicks">0次</b></span></div>
+                    <div class="qcc-stat-compact"><span>运行 <b id="qcc-stat-runtime">00:00:00</b></span><span>媒体 <b id="qcc-stat-video">0分钟</b> (<b id="qcc-stat-videos">0个</b>)</span><span>点击 <b id="qcc-stat-clicks">0次</b></span></div>
                     <div class="qcc-log-list" id="qcc-log-list"><div class="qcc-log-empty">暂无日志</div></div>
                 </div>
             </div>`;
@@ -1042,7 +2333,8 @@
 .qcc-field-head label,.qcc-field-row label,.qcc-double-item label{font-size:11px;color:#3a3a3c;font-weight:500}
 .qcc-field-row{display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:.5px solid rgba(15,23,42,.06);gap:8px}
 .qcc-field-compact{padding:6px 0}
-.qcc-interval-value{font-size:10px;font-weight:600;color:#4f6ef7;background:rgba(79,110,247,.10);padding:3px 8px;border-radius:6px;flex:0 0 auto}
+.qcc-interval-value{font-size:10px;font-weight:600;color:#4f6ef7;background:rgba(79,110,247,.10);padding:3px 8px;border-radius:6px;flex:0 0 auto;cursor:pointer;user-select:none;transition:all .18s}
+.qcc-interval-value:hover{background:rgba(79,110,247,.18)}
 .qcc-row-with-btn{gap:6px}
 .qcc-inline-btn{margin-left:auto;flex:0 0 auto;height:24px;padding:0 10px;border:0;border-radius:8px;background:linear-gradient(180deg,#5b78ff 0%,#4f6ef7 100%);color:#fff;font-size:10.5px;font-weight:500;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:4px;transition:all .18s;white-space:nowrap;box-shadow:0 3px 10px rgba(79,110,247,.28)}
 .qcc-inline-btn:hover{background:linear-gradient(180deg,#6b85ff 0%,#5b78ff 100%);transform:translateY(-1px)}
@@ -1129,6 +2421,9 @@
 .qcc-donate-emoji{font-size:34px;margin-bottom:8px}
 .qcc-donate-title{font-size:15px;font-weight:600;color:#1d1d1f;margin-bottom:6px}
 .qcc-donate-desc{font-size:11px;color:#6b7280;line-height:1.6;margin-bottom:12px}
+.qcc-buy-btn{display:flex;align-items:center;justify-content:center;width:100%;height:32px;margin-bottom:12px;border-radius:10px;background:linear-gradient(180deg,#ff7aa2 0%,#ff4d7d 100%);color:#fff;font-size:12px;font-weight:600;text-decoration:none;box-shadow:0 4px 14px rgba(255,77,125,.3);transition:all .18s;box-sizing:border-box}
+.qcc-buy-btn:hover{filter:brightness(1.06);transform:translateY(-1px)}
+.qcc-buy-btn:active{transform:scale(.97)}
 .qcc-donate-links{display:flex;justify-content:center;gap:6px;flex-wrap:wrap;margin-bottom:6px}
 .qcc-donate-links .qcc-donate-qq{margin-bottom:0}
 .qcc-donate-qq{display:inline-block;font-size:12px;font-weight:600;color:#4f6ef7;background:rgba(79,110,247,.10);padding:6px 12px;border-radius:8px;margin-bottom:6px;user-select:text}
@@ -1176,11 +2471,18 @@
 #quick-custom-clicker.qcc-dark .qcc-speed-btn{background:rgba(255,255,255,.08);color:#c7c7cc;border-color:rgba(255,255,255,.12)}
 #quick-custom-clicker.qcc-dark .qcc-speed-btn.active{background:linear-gradient(180deg,#6b85ff 0%,#5b78ff 100%);color:#fff;border-color:transparent}
 `;
-        document.head.appendChild(s); document.body.appendChild(panel);
+        (document.head || document.documentElement).appendChild(s);
+        document.body.appendChild(panel);
         applyScale(); applyTheme();
 
-        statusEl = document.getElementById('qcc-status'); statusTextEl = document.getElementById('qcc-status-text'); listCountEl = document.getElementById('qcc-list-count'); logListEl = document.getElementById('qcc-log-list');
-        statRT = document.getElementById('qcc-stat-runtime'); statV = document.getElementById('qcc-stat-video'); statVC = document.getElementById('qcc-stat-videos'); statC = document.getElementById('qcc-stat-clicks');
+        statusEl = document.getElementById('qcc-status');
+        statusTextEl = document.getElementById('qcc-status-text');
+        listCountEl = document.getElementById('qcc-list-count');
+        logListEl = document.getElementById('qcc-log-list');
+        statRT = document.getElementById('qcc-stat-runtime');
+        statV = document.getElementById('qcc-stat-video');
+        statVC = document.getElementById('qcc-stat-videos');
+        statC = document.getElementById('qcc-stat-clicks');
 
         if (logTimer) clearInterval(logTimer);
         logTimer = setInterval(() => { updateStats(); updateAuthTime(); }, 1000);
@@ -1190,22 +2492,56 @@
         document.getElementById('qcc-log-export').addEventListener('click', exportLogs);
 
         const themeToggle = document.getElementById('qcc-theme-toggle');
-        if (themeToggle) { themeToggle.checked = isDarkTheme; themeToggle.addEventListener('change', () => { isDarkTheme = themeToggle.checked; applyTheme(); }); }
-        panel.querySelectorAll('.qcc-theme-label').forEach(l => { l.addEventListener('click', () => { isDarkTheme = (l.dataset.theme === 'dark'); applyTheme(); }); });
+        if (themeToggle) {
+            themeToggle.checked = isDarkTheme;
+            themeToggle.addEventListener('change', () => { isDarkTheme = themeToggle.checked; applyTheme(); });
+        }
+        panel.querySelectorAll('.qcc-theme-label').forEach(l => {
+            l.addEventListener('click', () => { isDarkTheme = (l.dataset.theme === 'dark'); applyTheme(); });
+        });
 
-        const av = document.getElementById('qcc-auto-video'); const sb = document.getElementById('qcc-speed-block'); const sv = document.getElementById('qcc-speed-value');
-        const speedBtns = panel.querySelectorAll('.qcc-speed-btn'); const mci = document.getElementById('qcc-max-clicks');
+        const av = document.getElementById('qcc-auto-video');
+        const sb = document.getElementById('qcc-speed-block');
+        const sv = document.getElementById('qcc-speed-value');
+        const speedBtns = panel.querySelectorAll('.qcc-speed-btn');
+        const mci = document.getElementById('qcc-max-clicks');
         mci.value = String(maxClicks || 0);
-        mci.addEventListener('input', () => { const n = parseInt(mci.value, 10); maxClicks = (isNaN(n) || n < 0) ? 0 : n; saveCfg(); });
+        mci.addEventListener('input', () => {
+            const n = parseInt(mci.value, 10);
+            maxClicks = (isNaN(n) || n < 0) ? 0 : n;
+            saveCfg();
+        });
         mci.addEventListener('blur', () => { mci.value = String(maxClicks || 0); });
+
+        const ivEl = document.getElementById('qcc-interval-value');
+        function updateIntervalUI() {
+            const p = INTERVAL_PRESETS[intervalIdx] || INTERVAL_PRESETS[1];
+            if (ivEl) ivEl.textContent = p.label;
+        }
+        updateIntervalUI();
+        if (ivEl) {
+            ivEl.addEventListener('click', () => {
+                intervalIdx = (intervalIdx + 1) % INTERVAL_PRESETS.length;
+                saveCfg();
+                updateIntervalUI();
+                const p = INTERVAL_PRESETS[intervalIdx];
+                addLog(`⚙️ 随机间隔切换为 ${p.label}`, '');
+                setStatus(`随机间隔已切换为 ${p.label}`, '');
+            });
+        }
 
         syncAuthUI = function () {
             updatePickBtn();
-            const avEl = document.getElementById('qcc-auto-video'); const mcEl = document.getElementById('qcc-max-clicks');
-            const sBlk = document.getElementById('qcc-speed-block'); const eT = document.getElementById('qcc-execute-title');
-            const aL = document.getElementById('qcc-auto-video-label'); const aTip = document.getElementById('qcc-auth-tip');
-            if (authorized) {
+            const avEl = document.getElementById('qcc-auto-video');
+            const mcEl = document.getElementById('qcc-max-clicks');
+            const sBlk = document.getElementById('qcc-speed-block');
+            const eT = document.getElementById('qcc-execute-title');
+            const aL = document.getElementById('qcc-auto-video-label');
+            const aTip = document.getElementById('qcc-auth-tip');
+
+            if (authState.ok && isAuthorized()) {
                 loadCfg();
+                updateIntervalUI();
                 if (avEl) { avEl.disabled = false; avEl.checked = autoPlayVideo; }
                 if (mcEl) { mcEl.disabled = false; mcEl.value = String(maxClicks || 0); }
                 if (aL) aL.textContent = '自动播放';
@@ -1226,72 +2562,150 @@
                 speedBtns.forEach(b => b.classList.remove('active'));
             }
             updateAuthTime();
-            if (authorized && manualPicking) exitPick(false);
+            if (authState.ok && isAuthorized() && manualPicking) exitPick(false);
         };
-        function syncVUI() { av.checked = autoPlayVideo; sb.classList.toggle('qcc-hidden', !authorized || !autoPlayVideo); sv.textContent = videoSpeed + 'x'; speedBtns.forEach(b => b.classList.toggle('active', parseInt(b.dataset.speed, 10) === videoSpeed)); updateRunButtons(); }
-        function flashDonate() { const b = document.getElementById('qcc-donate'); if (!b) return; b.style.transition = 'all .2s'; b.style.transform = 'scale(1.08)'; b.style.boxShadow = '0 0 0 4px rgba(255,77,125,.3)'; setTimeout(() => { b.style.transform = 'scale(1)'; b.style.boxShadow = ''; }, 400); }
-        
+        function syncVUI() {
+            av.checked = autoPlayVideo;
+            sb.classList.toggle('qcc-hidden', !(authState.ok && isAuthorized()) || !autoPlayVideo);
+            sv.textContent = videoSpeed + 'x';
+            speedBtns.forEach(b => b.classList.toggle('active', parseInt(b.dataset.speed, 10) === videoSpeed));
+            updateRunButtons();
+        }
+        function flashDonate() {
+            const b = document.getElementById('qcc-donate');
+            if (!b) return;
+            b.style.transition = 'all .2s';
+            b.style.transform = 'scale(1.08)';
+            b.style.boxShadow = '0 0 0 4px rgba(255,77,125,.3)';
+            setTimeout(() => { b.style.transform = 'scale(1)'; b.style.boxShadow = ''; }, 400);
+        }
+
         av.addEventListener('click', e => {
-            if (!authorized) { e.preventDefault(); av.checked = false; autoPlayVideo = false; syncVUI(); setStatus('🔒 请点击【❤️ 捐赠 / 授权】解锁「自动播放视频」', ''); flashDonate(); return; }
-            autoPlayVideo = av.checked; syncVUI(); saveCfg(); setStatus(`自动播放视频: ${autoPlayVideo ? '开启' : '关闭'}`, ''); addLog(`⚙️ 自动播放视频 ${autoPlayVideo ? '开启' : '关闭'}`, '');
+            if (!(authState.ok && isAuthorized())) {
+                e.preventDefault(); av.checked = false; autoPlayVideo = false;
+                syncVUI();
+                setStatus('🔒 请点击【❤️ 捐赠 / 授权】解锁「自动播放媒体」', '');
+                flashDonate();
+                return;
+            }
+            autoPlayVideo = av.checked;
+            syncVUI(); saveCfg();
+            setStatus(`自动播放媒体: ${autoPlayVideo ? '开启' : '关闭'}`, '');
+            addLog(`⚙️ 自动播放媒体 ${autoPlayVideo ? '开启' : '关闭'}`, '');
         });
         speedBtns.forEach(b => b.addEventListener('click', () => {
-            if (!authorized) { setStatus('🔒 请先授权', ''); return; }
-            videoSpeed = parseInt(b.dataset.speed, 10) || 2; syncVUI(); saveCfg(); setStatus(`视频倍速已设为 ${videoSpeed}x`, ''); addLog(`⚙️ 视频倍速 ${videoSpeed}x`, '');
+            if (!(authState.ok && isAuthorized())) { setStatus('🔒 请先授权', ''); return; }
+            videoSpeed = parseInt(b.dataset.speed, 10) || 1;
+            syncVUI(); saveCfg();
+            setStatus(`播放倍速已设为 ${videoSpeed}x`, '');
+            addLog(`⚙️ 播放倍速 ${videoSpeed}x`, '');
         }));
         syncVUI();
 
         document.getElementById('qcc-auto-pick').addEventListener('click', () => { if (manualPicking) exitPick(true); else enterPick(); });
         document.getElementById('qcc-donate').addEventListener('click', openDonate);
+        const discussBtn = document.getElementById('qcc-discuss');
+        if (discussBtn) discussBtn.addEventListener('click', toggleDiscussionUI);
         document.getElementById('qcc-start').addEventListener('click', startClicking);
         document.getElementById('qcc-stop').addEventListener('click', stopClicking);
         document.getElementById('qcc-pause').addEventListener('click', () => { if (isPaused) resumeClicking(); else pauseClicking(); });
 
-        function toggleCollapse() { const b = document.getElementById('qcc-body'); const c = b.classList.toggle('collapsed'); panel.classList.toggle('qcc-collapsed', c); document.getElementById('qcc-min').textContent = c ? '+' : '−'; }
+        function toggleCollapse() {
+            const b = document.getElementById('qcc-body');
+            const c = b.classList.toggle('collapsed');
+            panel.classList.toggle('qcc-collapsed', c);
+            document.getElementById('qcc-min').textContent = c ? '+' : '−';
+        }
         document.getElementById('qcc-min').addEventListener('click', e => { e.stopPropagation(); toggleCollapse(); });
         document.getElementById('qcc-close').addEventListener('click', () => {
-            stopHB(); if (manualPicking) exitPick(false); stopClicking();
+            stopHB();
+            if (manualPicking) exitPick(false);
+            stopClicking();
             if (logTimer) { clearInterval(logTimer); logTimer = null; }
-            const dm = document.getElementById('qcc-donate-modal'); if (dm) dm.remove();
-            panel.remove(); syncAuthUI = null;
+            const dm = document.getElementById('qcc-donate-modal');
+            if (dm) dm.remove();
+            panel.remove();
+            syncAuthUI = null;
         });
 
         (function drag() {
-            const ed = document.getElementById('qcc-drag'); let dr = false, sx = 0, sy = 0, bl = 0, bt = 0;
+            const ed = document.getElementById('qcc-drag');
+            let dr = false, sx = 0, sy = 0, bl = 0, bt = 0;
             ed.addEventListener('mousedown', e => {
                 if (e.target.closest('.qcc-icon-btn')) return;
-                dr = true; const z = parseFloat(panel.style.zoom) || 1; sx = e.clientX; sy = e.clientY; const r = panel.getBoundingClientRect();
-                bl = r.left / z; bt = r.top / z; panel.style.right = 'auto'; panel.style.left = bl + 'px'; panel.style.top = bt + 'px'; e.preventDefault();
+                dr = true;
+                const z = parseFloat(panel.style.zoom) || 1;
+                sx = e.clientX; sy = e.clientY;
+                const r = panel.getBoundingClientRect();
+                bl = r.left / z; bt = r.top / z;
+                panel.style.right = 'auto';
+                panel.style.left = bl + 'px';
+                panel.style.top = bt + 'px';
+                e.preventDefault();
             });
             document.addEventListener('mousemove', e => {
-                if (!dr) return; const z = parseFloat(panel.style.zoom) || 1;
+                if (!dr) return;
+                const z = parseFloat(panel.style.zoom) || 1;
                 const nx = Math.max(0, Math.min(innerWidth / z - panel.offsetWidth, bl + (e.clientX - sx) / z));
                 const ny = Math.max(0, Math.min(innerHeight / z - 40, bt + (e.clientY - sy) / z));
-                panel.style.left = nx + 'px'; panel.style.top = ny + 'px';
+                panel.style.left = nx + 'px';
+                panel.style.top = ny + 'px';
             });
             document.addEventListener('mouseup', () => { dr = false; });
         })();
 
-        document.addEventListener('keydown', e => { if (e.key === 'Escape') { if (manualPicking) { exitPick(false); return; } if (isRunning) stopClicking(); } });
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape') {
+                if (manualPicking) { exitPick(false); return; }
+                if (isRunning) stopClicking();
+            }
+        });
 
         updatePickBtn(); renderList(); updateRunButtons();
         if (syncAuthUI) try { syncAuthUI(); } catch (e) {}
         (async () => {
-            await loadAuth(); updatePickBtn();
+            await loadAuth();
+            updatePickBtn();
             if (syncAuthUI) try { syncAuthUI(); } catch (e) {}
-            setStatus(authorized ? '✅ 已授权，点开始自动运行' : (authCode ? '⚠️ 上次验证未通过' : '等待操作'), '');
-            if (authorized && getResume()) { addLog('🔄 检测到续跑标志，2.5 秒后自动开始', 'ok'); await sleep(2500); clearResume(); startClicking(); }
+            setStatus(
+                authState.ok ? '✅ 已授权，点开始自动运行'
+                    : (authState.code ? '⚠️ 上次验证未通过，点开始可自动重验' : '等待操作'),
+                ''
+            );
+            if (authState.ok && getResume()) {
+                addLog('🔄 检测到续跑标志，2.5 秒后自动开始', 'ok');
+                await sleep(2500);
+                clearResume();
+                startClicking();
+            }
         })();
     }
 
     function safeBuild() {
         try {
-            if (!document.body) { setTimeout(safeBuild, 50); return; }
-            if (location.hostname === 'menhu.pt.ouchn.cn') { showPortalTip(); return; }
+            if (!document.body || !document.head) {
+                setTimeout(safeBuild, 50);
+                return;
+            }
+            initDiscussionWatcher();
+            if (location.hostname === 'menhu.pt.ouchn.cn') {
+                showPortalTip();
+                return;
+            }
             buildPanel();
-        } catch (e) { reportErr('面板构建失败', e, false); }
+        } catch (e) {
+            reportErr('面板构建失败', e, false);
+        }
     }
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', safeBuild, { once: true });
-    else safeBuild();
+
+    function boot() {
+        if (document.body && document.head) {
+            safeBuild();
+        } else {
+            setTimeout(boot, 50);
+        }
+    }
+    boot();
     window.addEventListener('resize', () => { try { applyScale(); } catch (e) {} });
+    console.log('[助手] 整合版 v5.6.2 已加载');
 })();
